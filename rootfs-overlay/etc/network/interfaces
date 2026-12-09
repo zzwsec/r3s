@@ -1,0 +1,10 @@
+auto lo
+iface lo inet loopback
+
+auto eth1
+iface eth1 inet static
+    address 192.168.5.1/24
+    address fd00:2000:1108:5::1/64
+
+auto eth0
+iface eth0 inet dhcp

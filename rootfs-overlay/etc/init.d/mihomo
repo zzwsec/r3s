@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+
+name="mihomo"
+description="mihomo Daemon, Another Clash Kernel."
+
+command="/usr/bin/mihomo"
+command_args="-d /etc/mihomo"
+pidfile="/run/${RC_SVCNAME}.pid"
+
+rc_ulimit="-n 1048576"
+
+supervisor="supervise-daemon"
+respawn_delay=3
+respawn_max=5
+respawn_period=60
+
+extra_started_commands="reload"
+
+depend() {
+    need net
+    after firewall
+}
+
+reload() {
+    ebegin "Reloading ${name} configuration"
+    supervise-daemon "${RC_SVCNAME}" --signal HUP
+    eend $?
+}

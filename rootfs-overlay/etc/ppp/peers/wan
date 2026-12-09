@@ -1,0 +1,16 @@
+plugin __PPPOE_PLUGIN__ eth0
+ifname ppp0
+user "CHANGE_ME_USER"
+noauth
+hide-password
+noipdefault
+usepeerdns
+defaultroute
++ipv6
+persist
+maxfail 0
+holdoff 5
+mtu 1492
+mru 1492
+lcp-echo-interval 20
+lcp-echo-failure 3

@@ -1,0 +1,29 @@
+#!/sbin/openrc-run
+
+name="sqm-cake"
+description="CAKE Smart Queue Management (SQM) traffic shaper for WAN"
+
+extra_started_commands="reload"
+
+depend() {
+    need net
+    after networking firewall
+}
+
+start() {
+    ebegin "Applying CAKE SQM traffic shaping"
+    /usr/local/sbin/sqm-cake start
+    eend $?
+}
+
+stop() {
+    ebegin "Removing CAKE SQM traffic shaping"
+    /usr/local/sbin/sqm-cake stop
+    eend $?
+}
+
+reload() {
+    ebegin "Reloading CAKE SQM traffic shaping"
+    /usr/local/sbin/sqm-cake reload
+    eend $?
+}

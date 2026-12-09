@@ -1,0 +1,28 @@
+#!/sbin/openrc-run
+
+name="smartdns"
+description="SmartDNS Server"
+
+command="/usr/sbin/smartdns"
+command_args="-f -p - -c /etc/smartdns/smartdns.conf"
+command_user="smartdns:smartdns"
+capabilities="^cap_net_raw"
+# capabilities="^cap_net_raw,^cap_net_bind_service"
+pidfile="/run/${RC_SVCNAME}.pid"
+
+supervisor="supervise-daemon"
+respawn_delay=2
+respawn_max=5
+respawn_period=60
+retry="TERM/15/KILL/5"
+
+depend() {
+    need net
+    provide dns
+    after firewall
+    before dnsmasq
+}
+
+start_pre() {
+    checkpath -d -o smartdns:smartdns -m 0750 /var/cache/smartdns /var/log/smartdns
+}

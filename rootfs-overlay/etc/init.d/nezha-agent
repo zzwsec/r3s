@@ -1,0 +1,20 @@
+#!/sbin/openrc-run
+
+name="nezha-agent"
+description="Nezha Monitoring Agent"
+
+command="/usr/local/bin/nezha-agent"
+command_args="-c /etc/nezha-agent/config.yml"
+command_user="nezha:nezha"
+capabilities="^cap_net_raw"
+pidfile="/run/${RC_SVCNAME}.pid"
+
+supervisor="supervise-daemon"
+respawn_delay=5
+respawn_max=5
+respawn_period=60
+
+depend() {
+    need net
+    after firewall
+}

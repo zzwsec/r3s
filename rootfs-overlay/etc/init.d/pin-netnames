@@ -1,0 +1,14 @@
+#!/sbin/openrc-run
+
+description="Pin NanoPi R3S physical network interface names (GMAC=eth0, PCIe Realtek=eth1)"
+
+depend() {
+    after hwdrivers mdev
+    before nftables networking
+}
+
+start() {
+    ebegin "Pinning NanoPi R3S network interface names"
+    /usr/local/sbin/pin-netnames
+    eend $?
+}

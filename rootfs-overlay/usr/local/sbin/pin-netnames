@@ -1,0 +1,121 @@
+#!/bin/sh
+set -eu
+export LC_ALL=C
+
+# Pin NanoPi R3S physical NIC names and verify identity before network/firewall start:
+#   - Onboard GMAC (fe010000.ethernet) -> eth0 (WAN)
+#   - PCIe Realtek NIC (r8169 / 0x10ec) -> eth1 (LAN)
+
+is_gmac_dev() {
+    case "$1" in
+        */fe010000.ethernet) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+is_pcie_lan_dev() {
+    dev_path="$1"
+    subsys="$(basename "$(readlink -f "$dev_path/subsystem" 2>/dev/null || true)")"
+    if [ "$subsys" = "pci" ]; then
+        vendor="$(cat "$dev_path/vendor" 2>/dev/null || true)"
+        driver="$(basename "$(readlink -f "$dev_path/driver" 2>/dev/null || true)")"
+        if [ "$vendor" = "0x10ec" ] || [ "$driver" = "r8169" ]; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+find_interfaces() {
+    gmac_if=""
+    pcie_if=""
+
+    for net_path in /sys/class/net/*; do
+        [ -d "$net_path" ] || continue
+        iface="$(basename "$net_path")"
+        [ "$iface" = "lo" ] && continue
+        [ -e "$net_path/device" ] || continue
+
+        dev_path="$(readlink -f "$net_path/device" 2>/dev/null || true)"
+        [ -n "$dev_path" ] || continue
+
+        if is_gmac_dev "$dev_path"; then
+            gmac_if="$iface"
+        elif is_pcie_lan_dev "$dev_path"; then
+            pcie_if="$iface"
+        fi
+    done
+}
+
+find_free_name() {
+    prefix="$1"
+    idx=0
+    while [ -e "/sys/class/net/${prefix}${idx}" ]; do
+        idx=$((idx + 1))
+    done
+    printf '%s%s\n' "$prefix" "$idx"
+}
+
+rename_if() {
+    src="$1"
+    dst="$2"
+    [ "$src" = "$dst" ] && return 0
+    ip link set dev "$src" down
+    ip link set dev "$src" name "$dst"
+}
+
+wait_count=0
+while [ "$wait_count" -lt 50 ]; do
+    find_interfaces
+    if [ -n "$gmac_if" ] && [ -n "$pcie_if" ]; then
+        break
+    fi
+    sleep 0.1
+    wait_count=$((wait_count + 1))
+done
+
+if [ -z "$gmac_if" ] || [ -z "$pcie_if" ]; then
+    logger -t pin-netnames -p daemon.err "Failed to detect both NICs (gmac='${gmac_if:-none}', pcie='${pcie_if:-none}'); aborting network startup." 2>/dev/null || true
+    echo "[ERROR] pin-netnames: 未能识别完整双网口 (gmac='${gmac_if:-none}', pcie='${pcie_if:-none}')，拒绝继续配置网络与防火墙。" >&2
+    exit 1
+fi
+
+need_gmac=0
+need_pcie=0
+[ "$gmac_if" != "eth0" ] && need_gmac=1
+[ "$pcie_if" != "eth1" ] && need_pcie=1
+
+if [ "$need_gmac" -eq 1 ]; then
+    tmp_gmac="$(find_free_name r3s_tmp)"
+    rename_if "$gmac_if" "$tmp_gmac"
+    gmac_if="$tmp_gmac"
+fi
+
+if [ "$need_pcie" -eq 1 ]; then
+    tmp_pcie="$(find_free_name r3s_tmp)"
+    rename_if "$pcie_if" "$tmp_pcie"
+    pcie_if="$tmp_pcie"
+fi
+
+if [ "$need_gmac" -eq 1 ] && [ -e /sys/class/net/eth0 ]; then
+    alt_name="$(find_free_name eth_alt)"
+    rename_if eth0 "$alt_name"
+fi
+
+if [ "$need_pcie" -eq 1 ] && [ -e /sys/class/net/eth1 ]; then
+    alt_name="$(find_free_name eth_alt)"
+    rename_if eth1 "$alt_name"
+fi
+
+[ "$need_gmac" -eq 1 ] && rename_if "$gmac_if" eth0
+[ "$need_pcie" -eq 1 ] && rename_if "$pcie_if" eth1
+
+# 最终二次校验 eth0 与 eth1 的硬件身份
+eth0_dev="$(readlink -f /sys/class/net/eth0/device 2>/dev/null || true)"
+eth1_dev="$(readlink -f /sys/class/net/eth1/device 2>/dev/null || true)"
+
+if [ -z "$eth0_dev" ] || ! is_gmac_dev "$eth0_dev" || [ -z "$eth1_dev" ] || ! is_pcie_lan_dev "$eth1_dev"; then
+    logger -t pin-netnames -p daemon.err "NIC identity verification failed after rename (eth0='$eth0_dev', eth1='$eth1_dev')." 2>/dev/null || true
+    echo "[ERROR] pin-netnames: 网口重命名后身份校验失败 (eth0='$eth0_dev', eth1='$eth1_dev')。" >&2
+    exit 1
+fi

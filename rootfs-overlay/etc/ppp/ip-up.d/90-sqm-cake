@@ -1,0 +1,3 @@
+#!/bin/sh
+# Re-apply CAKE SQM whenever the target PPP interface (e.g. ppp0) comes up
+exec /usr/local/sbin/sqm-cake ppp-up "${1:-}"

@@ -1,0 +1,18 @@
+#!/sbin/openrc-run
+
+description="Expand Alpine root partition and ext4 filesystem to fill SD card on first boot"
+
+depend() {
+    need localmount
+    before networking sshd dnsmasq
+}
+
+start() {
+    if [ -f /var/lib/grow-root.done ]; then
+        return 0
+    fi
+
+    ebegin "Expanding root partition to fill SD card"
+    /usr/local/sbin/grow-root
+    eend $?
+}

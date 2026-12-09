@@ -1,0 +1,74 @@
+#!/usr/sbin/nft -f
+# Rebuild filter/nat tables atomically without flushing table inet mihomo.
+# When Mihomo is running, reload via `nft -f /etc/nftables.nft` instead of `rc-service nftables restart`.
+table inet filter
+delete table inet filter
+table inet nat
+delete table inet nat
+
+define LAN_IF = "eth1"
+define WAN_IF = { "eth0", "ppp0" }
+define TUN_IF = { "genshin", "Meta", "mihomo", "tun*", "utun*" }
+
+table inet filter {
+    chain input {
+        type filter hook input priority filter; policy drop;
+
+        iifname "lo" accept
+        ct state invalid drop
+        ct state established,related accept
+
+        # Trusted LAN & Mihomo TUN
+        iifname $LAN_IF accept
+        iifname $TUN_IF accept
+
+        # Rate-limited ICMP / ICMPv6 (includes IPv6 ND, RA, PMTU)
+        ip protocol icmp icmp type {
+            echo-request,
+            destination-unreachable,
+            time-exceeded
+        } limit rate 10/second accept
+
+        ip6 nexthdr icmpv6 icmpv6 type {
+            echo-request,
+            destination-unreachable,
+            packet-too-big,
+            time-exceeded,
+            nd-router-advert,
+            nd-neighbor-solicit,
+            nd-neighbor-advert
+        } limit rate 10/second accept
+
+        # WAN DHCP / DHCPv6 client
+        iifname $WAN_IF udp sport 67 udp dport 68 accept
+        iifname $WAN_IF udp sport 547 udp dport 546 accept
+    }
+
+    chain forward {
+        type filter hook forward priority filter; policy drop;
+
+        ct state invalid drop
+
+        # TCP MSS clamping for PPPoE (1492 MTU)
+        oifname $WAN_IF tcp flags syn tcp option maxseg size set rt mtu
+
+        ct state established,related accept
+        iifname $LAN_IF oifname $WAN_IF accept
+        iifname $LAN_IF oifname $TUN_IF accept
+        iifname $TUN_IF accept
+    }
+
+    chain output {
+        type filter hook output priority filter; policy accept;
+    }
+}
+
+table inet nat {
+    chain postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        meta nfproto ipv4 oifname $WAN_IF masquerade
+        ip6 saddr fd00::/8 oifname $WAN_IF masquerade
+    }
+}
+
+include "/etc/nftables.d/*.nft"

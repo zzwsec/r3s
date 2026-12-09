@@ -1,0 +1,333 @@
+#!/bin/sh
+# 从 GitHub Releases 拉取最高版本的 nanopi-r3s-linux-*.tar.xz，校验后以带版本号路径安装，
+# 原子切换 extlinux 默认引导项，并保留当前运行内核作为回退项。
+#
+# 运行环境: Alpine (BusyBox ash)，仅使用 POSIX sh 语法（不用 [[ ]]、数组、<<<、进程替换）。
+# 环境变量: R3S_REPO（覆盖默认仓库 owner/repo）、GITHUB_TOKEN（可选，提高 API 配额）
+#
+# 上游参考：
+#   GitHub Releases REST API: https://docs.github.com/en/rest/releases/releases
+#
+# BusyBox ash / dash 均支持 local，虽非 POSIX 标准但可安全使用。
+# shellcheck disable=SC3043
+set -eu
+export LC_ALL=C
+
+# 构建时由 configure-rootfs.sh 替换此行
+DEFAULT_REPO="__GITHUB_REPO__"
+
+readonly REPO="${R3S_REPO:-$DEFAULT_REPO}"
+readonly STATE_DIR="/var/lib/r3s-kernel"
+readonly STATE_FILE="${STATE_DIR}/installed_version"
+readonly EXTLINUX_CONF="/boot/extlinux/extlinux.conf"
+readonly DEFAULT_PARTUUID="52335300-0000-4000-8000-000000000001"
+readonly LOCAL_VER="-r3s"
+readonly DTB="rockchip/rk3566-nanopi-r3s.dtb"
+readonly BOOTARGS_EXTRA="rootfstype=ext4 rootwait rw console=ttyS2,1500000n8 net.ifnames=0"
+
+FORCE=0
+ALLOW_DOWNGRADE=0
+TMP_DIR=""
+PREV_ENTRY=""   # 写入 extlinux 的回退项内核版本，为空表示未生成
+
+die() { echo "[ERROR] $*" >&2; exit 1; }
+log() { echo "==> [Kernel] $*"; }
+
+usage() {
+    cat <<'EOF'
+Usage: upgrade-kernel [--force] [--allow-downgrade]
+
+Options:
+  --force             即使远端版本与已装版本相同也重新安装
+  --allow-downgrade   允许安装低于已装版本的内核
+
+Environment:
+  R3S_REPO            覆盖默认 GitHub 仓库 (owner/repo)
+  GITHUB_TOKEN        附带认证 Token，避免匿名 API 限流
+EOF
+}
+
+curl_safe() {
+    curl -sS --retry 3 --retry-connrefused --connect-timeout 10 --speed-limit 1024 --speed-time 30 "$@"
+}
+
+# 用法: api_get <url> [curl 参数]...
+# 有 GITHUB_TOKEN 时附带认证头；用 set -- 拼参数，避免未加引号展开带来的分词问题。
+api_get() {
+    set -- -H "Accept: application/vnd.github+json" "$@"
+    [ -z "${GITHUB_TOKEN:-}" ] || set -- -H "Authorization: Bearer ${GITHUB_TOKEN}" "$@"
+    curl_safe -fL "$@"
+}
+
+# 用法: is_version <str>  仅接受 X.Y 或 X.Y.Z 形式。
+is_version() {
+    printf '%s\n' "$1" | grep -Eqx '[0-9]+\.[0-9]+(\.[0-9]+)?'
+}
+
+# 用法: cmp_ver <a> <b>
+# a == b 返回 0，a > b 返回 1，a < b 返回 2。调用时需写成 `cmp_ver ... || rc=$?`。
+cmp_ver() {
+    awk -v a="$1" -v b="$2" 'BEGIN {
+        na = split(a, va, "."); nb = split(b, vb, ".");
+        n = (na > nb ? na : nb);
+        for (i = 1; i <= n; i++) {
+            xa = (i <= na ? va[i] + 0 : 0);
+            xb = (i <= nb ? vb[i] + 0 : 0);
+            if (xa > xb) exit 1;
+            if (xa < xb) exit 2;
+        }
+        exit 0;
+    }'
+}
+
+# 用法: ver_gt <a> <b>  当版本号 a > b 时返回 0。
+ver_gt() {
+    local rc=0
+    cmp_ver "$1" "$2" || rc=$?
+    [ "$rc" -eq 1 ]
+}
+
+parse_args() {
+    for arg in "$@"; do
+        case "$arg" in
+            --force)           FORCE=1 ;;
+            --allow-downgrade) ALLOW_DOWNGRADE=1 ;;
+            -h|--help)         usage; exit 0 ;;
+            *)                 usage >&2; die "未知参数: $arg" ;;
+        esac
+    done
+}
+
+check_env() {
+    [ "$(id -u)" -eq 0 ] || die "请以 root 身份运行。"
+    if [ -z "$REPO" ] || [ "$REPO" = "__GITHUB_REPO__" ]; then
+        die "请先通过环境变量 R3S_REPO=owner/repo 指定仓库地址。"
+    fi
+    for cmd in curl jq sha256sum tar xz depmod; do
+        command -v "$cmd" > /dev/null 2>&1 || die "缺少依赖命令: $cmd"
+    done
+}
+
+# 从 Releases JSON 提取正式发布且已上传完成的资源：tag<TAB>name<TAB>url
+list_uploaded_assets() {
+    jq -r '
+        .[] | select(.draft == false and .prerelease == false)
+        | .tag_name as $tag
+        | .assets[] | select(.state == "uploaded")
+        | [$tag, .name, .browser_download_url] | @tsv
+    ' "$1"
+}
+
+# 用法: parse_pkg_version <asset_name>
+# 若文件名形如 nanopi-r3s-linux-<ver>.tar.xz 且 <ver> 合法，输出版本号并返回 0。
+parse_pkg_version() {
+    local ver
+    case "$1" in
+        nanopi-r3s-linux-*.tar.xz)
+            ver="${1#nanopi-r3s-linux-}"
+            ver="${ver%.tar.xz}"
+            is_version "$ver" && printf '%s\n' "$ver"
+            ;;
+        *) return 1 ;;
+    esac
+}
+
+# 用法: find_asset_url <assets_tsv> <tag> <name>
+# 在同一 Release 下查找指定资源的下载地址；未找到时输出空串。
+find_asset_url() {
+    awk -F '\t' -v tag="$2" -v name="$3" \
+        '$1 == tag && $2 == name { print $3; exit }' "$1"
+}
+
+# 查询 Releases，选出版本号最高的可用内核包，设置 NEW_VER PKG_NAME PKG_URL SHA_URL。
+find_latest_release() {
+    local releases="$TMP_DIR/releases.json" assets="$TMP_DIR/assets.tsv"
+    local tab tag name pkg_url sha_url ver
+
+    api_get "https://api.github.com/repos/${REPO}/releases?per_page=100" -o "$releases" \
+        || die "请求 GitHub Releases 接口失败。"
+    list_uploaded_assets "$releases" > "$assets" \
+        || die "解析 Releases 数据失败。"
+
+    NEW_VER=""
+    tab="$(printf '\t')"
+    while IFS="$tab" read -r tag name pkg_url; do
+        ver="$(parse_pkg_version "$name")" || continue
+        sha_url="$(find_asset_url "$assets" "$tag" "${name}.sha256")"
+        [ -n "$sha_url" ] || continue
+
+        if [ -z "$NEW_VER" ] || ver_gt "$ver" "$NEW_VER"; then
+            NEW_VER="$ver"
+            PKG_NAME="$name"
+            PKG_URL="$pkg_url"
+            SHA_URL="$sha_url"
+        fi
+    done < "$assets"
+
+    [ -n "$NEW_VER" ] || die "未在 Releases 中找到可用的 nanopi-r3s-linux-*.tar.xz 与对应 .sha256。"
+}
+
+# 设置 RUNNING_KVER RUNNING_VER INSTALLED_VER。
+# 磁盘已装版本优先取状态文件（升级后未重启时与运行版本不同），否则取运行版本。
+detect_local_versions() {
+    local saved=""
+    RUNNING_KVER="$(uname -r)"
+    RUNNING_VER="${RUNNING_KVER%"$LOCAL_VER"}"
+    INSTALLED_VER="$RUNNING_VER"
+
+    [ -r "$STATE_FILE" ] && saved="$(tr -d '[:space:]' < "$STATE_FILE")"
+    if [ -n "$saved" ] && is_version "$saved"; then
+        INSTALLED_VER="$saved"
+    fi
+}
+
+# 返回 0 表示需要安装，返回 1 表示已是最新无需操作；拒绝降级时直接退出。
+need_upgrade() {
+    local rc=0
+    cmp_ver "$NEW_VER" "$INSTALLED_VER" || rc=$?
+    case "$rc" in
+        0) [ "$FORCE" -eq 1 ] ;;
+        1) return 0 ;;
+        2) [ "$ALLOW_DOWNGRADE" -eq 1 ] \
+               || die "远端最高版本 (${NEW_VER}) 低于当前已装版本 (${INSTALLED_VER})，已拒绝降级（如需降级请加 --allow-downgrade）。" ;;
+        *) die "版本比较失败: ${NEW_VER} vs ${INSTALLED_VER}" ;;
+    esac
+}
+
+# 下载、校验并解压内核包到 $TMP_DIR/extract
+fetch_package() {
+    local sha="${PKG_NAME}.sha256"
+    log "下载 ${PKG_NAME}"
+    curl_safe -fL "$PKG_URL" -o "$TMP_DIR/$PKG_NAME" || die "下载内核包失败。"
+    curl_safe -fL "$SHA_URL" -o "$TMP_DIR/$sha" || die "下载校验文件失败。"
+    (cd "$TMP_DIR" && sha256sum -c "$sha") || die "内核包校验失败。"
+
+    mkdir -p "$TMP_DIR/extract"
+    tar -xJf "$TMP_DIR/$PKG_NAME" -C "$TMP_DIR/extract"
+    [ -s "$TMP_DIR/extract/boot/Image" ] || die "内核包中缺少 /boot/Image。"
+    [ -s "$TMP_DIR/extract/boot/dtbs/$DTB" ] || die "内核包中缺少 ${DTB##*/}。"
+}
+
+# 1. 以带版本号路径完整写入新内核、设备树与模块，绝不直接覆盖当前正在引导的文件
+install_kernel() {
+    local src="$TMP_DIR/extract" image="/boot/Image-${NEW_VER}" dtbs="/boot/dtbs-${NEW_VER}"
+    log "安装 ${NEW_VER}${LOCAL_VER} 内核、设备树与模块"
+
+    cp -f "$src/boot/Image" "${image}.tmp"
+    mv -f "${image}.tmp" "$image"
+
+    rm -rf "${dtbs}.tmp"
+    mkdir -p "${dtbs}.tmp"
+    cp -af "$src/boot/dtbs/." "${dtbs}.tmp/"
+    rm -rf "$dtbs"
+    mv -f "${dtbs}.tmp" "$dtbs"
+
+    if [ -d "$src/lib/modules" ]; then
+        mkdir -p /lib/modules
+        cp -af "$src/lib/modules/." /lib/modules/
+    fi
+    if [ -d "/lib/modules/${NEW_VER}${LOCAL_VER}" ]; then
+        depmod -a "${NEW_VER}${LOCAL_VER}"
+    fi
+}
+
+# 用法: extlinux_entry <label> <version> <partuuid>
+extlinux_entry() {
+    cat <<EOF
+
+label $1
+    kernel /boot/Image-$2
+    fdt /boot/dtbs-$2/${DTB}
+    append root=PARTUUID=$3 ${BOOTARGS_EXTRA}
+EOF
+}
+
+# 2. 生成新 extlinux.conf（默认指向新版，保留当前运行版本作为回退项）并原子替换
+switch_boot() {
+    local partuuid="" tmp="${EXTLINUX_CONF}.tmp"
+
+    # 沿用现有配置中的 PARTUUID，读取不到时使用出厂默认值
+    if [ -r "$EXTLINUX_CONF" ]; then
+        partuuid="$(sed -nE 's/.*root=PARTUUID=([^[:space:]]+).*/\1/p' "$EXTLINUX_CONF" | head -n 1)"
+    fi
+    partuuid="${partuuid:-$DEFAULT_PARTUUID}"
+
+    PREV_ENTRY=""
+    if [ "$RUNNING_VER" != "$NEW_VER" ] \
+        && [ -s "/boot/Image-${RUNNING_VER}" ] \
+        && [ -s "/boot/dtbs-${RUNNING_VER}/${DTB}" ]; then
+        PREV_ENTRY="$RUNNING_KVER"
+    fi
+
+    mkdir -p "${EXTLINUX_CONF%/*}"
+    {
+        printf '%s\n' "menu title NanoPi R3S Alpine Linux" "default alpine" "timeout 10"
+        extlinux_entry alpine "$NEW_VER" "$partuuid"
+        [ -z "$PREV_ENTRY" ] || extlinux_entry alpine-prev "$RUNNING_VER" "$partuuid"
+    } > "$tmp"
+
+    sync
+    mv -f "$tmp" "$EXTLINUX_CONF"
+}
+
+# 用法: prune <path-prefix> <keep>...
+# 删除 <prefix>* 中后缀不在保留列表里的文件或目录。
+prune() {
+    local prefix="$1" path name keep
+    shift
+    for path in "$prefix"*; do
+        [ -e "$path" ] || continue
+        name="${path#"$prefix"}"
+        for keep in "$@"; do
+            [ "$name" = "$keep" ] && continue 2
+        done
+        rm -rf -- "$path"
+    done
+}
+
+# 3. 引导切换完成后，清理既非当前运行版本也非新安装版本的旧内核、设备树与模块
+cleanup_old() {
+    log "清理旧版本内核文件"
+    prune /boot/Image- "$RUNNING_VER" "$NEW_VER"
+    prune /boot/dtbs- "$RUNNING_VER" "$NEW_VER"
+    prune /lib/modules/ "$RUNNING_KVER" "${NEW_VER}${LOCAL_VER}"
+}
+
+save_state() {
+    mkdir -p "$STATE_DIR"
+    printf '%s\n' "$NEW_VER" > "$STATE_FILE"
+    sync
+}
+
+
+main() {
+    parse_args "$@"
+    check_env
+
+    TMP_DIR="$(mktemp -d /tmp/r3s-kernel-upgrade.XXXXXX)"
+    trap 'rm -rf "$TMP_DIR"' EXIT
+    trap 'exit 130' INT TERM
+
+    find_latest_release
+    detect_local_versions
+    log "运行中: ${RUNNING_KVER} | 磁盘已装: ${INSTALLED_VER}${LOCAL_VER} | 远端最高: ${NEW_VER}${LOCAL_VER}"
+
+    if ! need_upgrade; then
+        log "磁盘内核已是最新版本，无需重复升级。"
+        exit 0
+    fi
+
+    fetch_package
+    install_kernel
+    switch_boot
+    cleanup_old
+    save_state
+
+    if [ -n "$PREV_ENTRY" ]; then
+        log "已原子切换引导至 ${NEW_VER}${LOCAL_VER}（保留 ${PREV_ENTRY} 回退项，未重启；重启后生效）。"
+    else
+        log "已原子切换引导至 ${NEW_VER}${LOCAL_VER}（无可用回退项，未重启；重启后生效）。"
+    fi
+}
+
+main "$@"

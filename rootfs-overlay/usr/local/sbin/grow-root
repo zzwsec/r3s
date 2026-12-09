@@ -1,0 +1,67 @@
+#!/bin/sh
+set -eu
+export LC_ALL=C
+
+MARKER="/var/lib/grow-root.done"
+LOG="/var/log/grow-root.log"
+
+[ -f "$MARKER" ] && exit 0
+
+exec >>"$LOG" 2>&1
+echo "[$(date '+%Y-%m-%d %H:%M:%S')] Checking SD card root partition capacity..."
+
+root_src="$(findmnt -n -o SOURCE /)"
+root_dev="$(readlink -f "$root_src")"
+part_name="$(basename "$root_dev")"
+part_sys="$(readlink -f "/sys/class/block/$part_name")"
+
+if [ ! -f "$part_sys/partition" ]; then
+    echo "Error: $root_dev is not a partitioned block device."
+    exit 1
+fi
+
+part_num="$(cat "$part_sys/partition")"
+disk_sys="$(dirname "$part_sys")"
+disk_name="$(basename "$disk_sys")"
+disk_dev="/dev/$disk_name"
+
+# 仅当根分区是磁盘最后一个分区时才执行扩容
+max_part=0
+for p in "$disk_sys"/*/partition; do
+    [ -f "$p" ] || continue
+    n="$(cat "$p")"
+    [ "$n" -gt "$max_part" ] && max_part="$n"
+done
+
+if [ "$part_num" -ne "$max_part" ]; then
+    echo "Refusing to expand: partition $part_num is not the last partition (max=$max_part)."
+    exit 1
+fi
+
+disk_sectors="$(cat "$disk_sys/size")"
+part_start="$(cat "$part_sys/start")"
+part_size="$(cat "$part_sys/size")"
+part_end=$((part_start + part_size))
+free_sectors=$((disk_sectors - part_end - 2048))
+
+if [ "$free_sectors" -gt 8192 ]; then
+    echo "Expanding $root_dev on $disk_dev (${free_sectors} free sectors available)..."
+    sgdisk -e "$disk_dev"
+    echo ", +" | sfdisk --no-reread -N "$part_num" "$disk_dev"
+    partx -u -n "$part_num" "$disk_dev"
+else
+    echo "Partition already fills available space (free_sectors=$free_sectors)."
+fi
+
+echo "Resizing ext4 filesystem on $root_dev..."
+resize2fs "$root_dev"
+
+part_size_after="$(cat "$part_sys/size")"
+free_after=$((disk_sectors - part_start - part_size_after - 2048))
+
+if [ "$free_after" -le 8192 ]; then
+    mkdir -p "$(dirname "$MARKER")"
+    date -u '+%Y-%m-%dT%H:%M:%SZ' > "$MARKER"
+    rc-update del grow-root boot >/dev/null 2>&1 || true
+    echo "Expansion complete. Disabled grow-root from future boots."
+fi
