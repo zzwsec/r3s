@@ -1,5 +1,7 @@
-plugin __PPPOE_PLUGIN__ eth0
+plugin pppoe.so eth0
 ifname ppp0
+ip-up-script /etc/ppp/ip-up.d/90-sqm-cake
+ip-down-script /etc/ppp/ip-down.d/90-sqm-cake
 user "CHANGE_ME_USER"
 noauth
 hide-password

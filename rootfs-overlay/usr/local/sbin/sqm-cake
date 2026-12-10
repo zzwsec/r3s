@@ -8,10 +8,10 @@ if [ -r "$CONF" ]; then
     . "$CONF"
 fi
 
-: "${SQM_DEV:=eth0}"
+: "${SQM_DEV:=ppp0}"
 : "${SQM_UPLINK_KBIT:=0}"
 : "${SQM_DOWNLINK_KBIT:=0}"
-: "${SQM_OVERHEAD:=18}"
+: "${SQM_OVERHEAD:=34}"
 : "${SQM_MPU:=64}"
 : "${SQM_DIFFSERV:=diffserv4}"
 : "${SQM_ACK_FILTER:=1}"

@@ -80,24 +80,15 @@ apply_overlay() {
         etc/chrony/chrony.conf \
         etc/conf.d/{sqm-cake,syslog} \
         etc/network/interfaces \
-        etc/nftables.d/00-readme.nft \
         etc/smartdns/smartdns.conf \
         etc/ssh/sshd_config.d/99-router.conf \
         etc/sysctl.d/99-router.conf \
-        etc/udhcpc/udhcpc.conf \
         {etc/skel,root}/{.bashrc,.bash_profile,.vimrc}
 
     # 仅替换 DEFAULT_REPO= 这一行，避免误改占位符校验逻辑
     if [[ -n "$GITHUB_REPO" ]]; then
         sed -i "s|^DEFAULT_REPO=.*|DEFAULT_REPO=\"${GITHUB_REPO}\"|" "$R/usr/local/sbin/upgrade-kernel"
     fi
-
-    # 兼容 ppp 2.4 (rp-pppoe.so) 与 ppp 2.5+ (pppoe.so)
-    local plugin="pppoe.so"
-    if [[ -z "$(find "$R/usr/lib/pppd" -name pppoe.so -print -quit 2>/dev/null)" ]]; then
-        plugin="rp-pppoe.so"
-    fi
-    sed -i "s|__PPPOE_PLUGIN__|${plugin}|g" "$R/etc/ppp/peers/wan"
 }
 
 # 3. 将 root 与新建用户的默认登录 Shell 设为 /bin/bash

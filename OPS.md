@@ -8,11 +8,19 @@
 - **Linux 命令行**：
 
 ```bash
-image='nanopi-r3s-<Alpine 版本>-<内核版本>.img.xz'
-sha256sum -c "${image}.sha256" && {
-    sudo umount /dev/sdX* 2>/dev/null || true
-    xz -dc -- "$image" | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
-}
+(
+    set -eo pipefail
+    image='nanopi-r3s-<Alpine 版本>-<内核版本>.img.xz'
+    disk=/dev/sdX  # 改成 SD 卡的整盘设备
+    sha256sum -c "${image}.sha256"
+    devices=$(lsblk -lnpo NAME "$disk" | tac)
+    for dev in $devices; do
+        if findmnt -rn -S "$dev" >/dev/null; then
+            sudo umount --all-targets "$dev"
+        fi
+    done
+    xz -dc -- "$image" | sudo dd of="$disk" bs=4M conv=fsync status=progress
+)
 ```
 
 第一次通电建议先拿网线把电脑直连 R3S 的 **LAN 口（`eth1`）**，免得和上级同网段路由器撞 DHCP。插电等 15–30 秒，`grow-root` 会自动扩满根分区（日志在 `/var/log/grow-root.log`）。SSH 初始密码是 `admin`，登上去先改密码：
@@ -41,10 +49,9 @@ ip -br addr
 ethtool eth0 | grep -E 'Speed|Duplex|Link detected'
 ethtool eth1 | grep -E 'Speed|Duplex|Link detected'
 
-# 服务、防火墙、DNS 与 NTP
+# 服务、防火墙与 NTP
 rc-status
 nft list ruleset
-dig +short mirrors.cernet.edu.cn @127.0.0.1
 chronyc sources
 ```
 
@@ -65,52 +72,28 @@ upgrade-kernel
 - `upgrade-kernel --allow-downgrade`：允许装比当前更低的版本；
 - `R3S_REPO=owner/repo upgrade-kernel`：临时换别的仓库拉包；
 
-## 4. DHCP 切 PPPoE
+## 4. 配置 PPPoE
 
-1. 填好宽带账号密码（保持 `0600` 权限）：
+镜像默认通过 `eth0` 拨号，使用 `ppp0` 出口。从 LAN 口登录后，在 `/etc/ppp/peers/wan` 中填入宽带账号，在 `/etc/ppp/chap-secrets` 和 `/etc/ppp/pap-secrets` 中填入同一账号及密码。这三个文件保持 `0600` 权限。
 
-```bash
-sed -i 's/CHANGE_ME_USER/你的宽带账号/g' /etc/ppp/peers/wan /etc/ppp/chap-secrets /etc/ppp/pap-secrets
-sed -i 's/CHANGE_ME_PASS/你的宽带密码/g' /etc/ppp/chap-secrets /etc/ppp/pap-secrets
-chmod 600 /etc/ppp/peers/wan /etc/ppp/chap-secrets /etc/ppp/pap-secrets
-```
-
-2. 改 `/etc/network/interfaces`（Alpine `ifupdown-ng` 写法，`eth0` 设成 `manual` 只负责拉起物理口，拨号走 `ppp0`）：
-
-```text
-auto lo
-iface lo inet loopback
-
-auto eth1
-iface eth1 inet static
-    address 192.168.5.1/24
-    address fd00:2000:1108:5::1/64
-
-auto eth0
-iface eth0 inet manual
-    up ip link set $IFACE up
-    down ip link set $IFACE down
-
-auto ppp0
-iface ppp0 inet ppp
-    ppp-provider wan
-    ppp-physdev eth0
-```
-
-3. 重启网络（`nftables.nft` 里的 `WAN_IF` 已经同时包含 `eth0` 和 `ppp0`，不用改防火墙）：
+重新拨号并检查地址和路由。
 
 ```bash
-rc-service networking restart
-ip a show ppp0
+ifdown ppp0
+ifup ppp0
+ip addr show dev ppp0
+ip -4 route show default
 ip -6 route show default
+dig +short mirrors.cernet.edu.cn @127.0.0.1
 ```
+
+公网 IPv6 取决于运营商在 PPPoE 链路上的配置。仅通过 DHCPv6-PD 提供前缀的线路还需要客户端申请前缀。
 
 ## 5. 开启 CAKE SQM 限速
 
 先测出宽带实际能跑到的上/下行带宽，按实测值的 **85%–92%** 填进 `/etc/conf.d/sqm-cake`（家宽一般先限上行就够用，下行看情况开）：
 
-- DHCP：`SQM_DEV="eth0"`，`SQM_OVERHEAD="18"`
-- PPPoE：`SQM_DEV="ppp0"`，`SQM_OVERHEAD="34"`
+PPPoE 默认使用 `SQM_DEV="ppp0"` 和 `SQM_OVERHEAD="34"`。
 
 ```bash
 rc-update add sqm-cake default

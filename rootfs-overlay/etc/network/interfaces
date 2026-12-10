@@ -7,4 +7,12 @@ iface eth1 inet static
     address fd00:2000:1108:5::1/64
 
 auto eth0
-iface eth0 inet dhcp
+iface eth0 inet manual
+    pre-up sysctl -qw net.ipv6.conf.eth0.accept_ra=0
+    up ip link set $IFACE up
+    down ip link set $IFACE down
+
+auto ppp0
+iface ppp0 inet ppp
+    ppp-provider wan
+    ppp-physdev eth0

@@ -4,15 +4,14 @@
 #
 # Reference:
 #   - Set rates to 85%-92% of measured throughput (0 disables shaping).
-#   - Switch SQM_DEV="ppp0" and SQM_OVERHEAD="34" when using PPPoE.
 #   - /etc/ppp/ip-up.d/90-sqm-cake automatically reapplies CAKE on PPPoE reconnect.
 
-SQM_DEV="eth0"
+SQM_DEV="ppp0"
 SQM_UPLINK_KBIT="0"
 SQM_DOWNLINK_KBIT="0"
 
-# Link-layer overhead (Ethernet DHCP: 18; Fiber PPPoE: 34)
-SQM_OVERHEAD="18"
+# PPPoE link-layer overhead
+SQM_OVERHEAD="34"
 SQM_MPU="64"
 
 # Egress diffserv mode (diffserv4 or besteffort)

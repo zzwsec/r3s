@@ -26,7 +26,7 @@ readonly BOOTARGS_EXTRA="rootfstype=ext4 rootwait rw console=ttyS2,1500000n8 net
 FORCE=0
 ALLOW_DOWNGRADE=0
 TMP_DIR=""
-PREV_ENTRY=""
+PREV_VER=""
 
 die() { echo "[ERROR] $*" >&2; exit 1; }
 log() { echo "==> [Kernel] $*"; }
@@ -228,19 +228,25 @@ switch_boot() {
     fi
     partuuid="${partuuid:-$DEFAULT_PARTUUID}"
 
-    # Add a fallback entry only if the running kernel differs and its boot files exist
-    PREV_ENTRY=""
-    if [ "$RUNNING_VER" != "$NEW_VER" ] \
-        && [ -s "/boot/Image-${RUNNING_VER}" ] \
-        && [ -s "/boot/dtbs-${RUNNING_VER}/${DTB}" ]; then
-        PREV_ENTRY="$RUNNING_KVER"
+    PREV_VER="$RUNNING_VER"
+    if [ "$RUNNING_VER" = "$NEW_VER" ]; then
+        PREV_VER=""
+        if [ -r "$EXTLINUX_CONF" ]; then
+            PREV_VER="$(awk '$1 == "label" { prev = ($2 == "alpine-prev") }
+                prev && $1 == "kernel" && $2 ~ /^\/boot\/Image-[0-9]+\.[0-9]+\.[0-9]+$/ {
+                    sub(/^\/boot\/Image-/, "", $2); print $2; exit
+                }' "$EXTLINUX_CONF")"
+        fi
+    fi
+    if [ "$PREV_VER" = "$NEW_VER" ] || [ ! -s "/boot/Image-$PREV_VER" ] || [ ! -s "/boot/dtbs-$PREV_VER/$DTB" ]; then
+        PREV_VER=""
     fi
 
     mkdir -p "${EXTLINUX_CONF%/*}"
     {
         printf '%s\n' "menu title NanoPi R3S Alpine Linux" "default alpine" "timeout 10"
         extlinux_entry alpine "$NEW_VER" "$partuuid"
-        [ -z "$PREV_ENTRY" ] || extlinux_entry alpine-prev "$RUNNING_VER" "$partuuid"
+        [ -z "$PREV_VER" ] || extlinux_entry alpine-prev "$PREV_VER" "$partuuid"
     } > "$tmp"
 
     [ -s "$tmp" ] || die "Failed to generate extlinux.conf"
@@ -266,9 +272,9 @@ prune() {
 # Run only after switch_boot succeeds; keep both the running and newly installed versions
 cleanup_old() {
     log "Removing old kernel files"
-    prune /boot/Image- "$RUNNING_VER" "$NEW_VER"
-    prune /boot/dtbs- "$RUNNING_VER" "$NEW_VER"
-    prune /lib/modules/ "$RUNNING_KVER" "${NEW_VER}${LOCAL_VER}"
+    prune /boot/Image- "$RUNNING_VER" "$NEW_VER" "$PREV_VER"
+    prune /boot/dtbs- "$RUNNING_VER" "$NEW_VER" "$PREV_VER"
+    prune /lib/modules/ "$RUNNING_KVER" "${NEW_VER}${LOCAL_VER}" "${PREV_VER}${LOCAL_VER}"
 }
 
 # Record installed version atomically so repeated runs before reboot do not re-download
@@ -304,8 +310,8 @@ main() {
     cleanup_old
     save_state
 
-    if [ -n "$PREV_ENTRY" ]; then
-        log "Reboot to load kernel ${NEW_VER}${LOCAL_VER}. Fallback kernel ${PREV_ENTRY} retained"
+    if [ -n "$PREV_VER" ]; then
+        log "Reboot to load kernel ${NEW_VER}${LOCAL_VER}. Fallback kernel ${PREV_VER}${LOCAL_VER} retained"
     else
         log "Reboot to load kernel ${NEW_VER}${LOCAL_VER}. No fallback kernel available"
     fi

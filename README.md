@@ -3,7 +3,7 @@
 编译 NanoPi R3S（RK3566，MicroSD 卡启动）使用的 Alpine Linux 主路由镜像。引导和内核都跟主线走，在 GitHub Actions 的 `ubuntu-24.04-arm` 原生 ARM64 环境里从源码构建。
 
 > [!TIP]
-> 刷卡、上机检查、切换 PPPoE、CAKE 限速、Mihomo / Nezha 配置、端口转发和串口排错命令见 **[OPS.md](OPS.md)**。
+> 刷卡、上机检查、PPPoE 拨号、CAKE 限速、Mihomo / Nezha 配置、端口转发和串口排错命令见 **[OPS.md](OPS.md)**。
 
 ## 🗺️ 网络与 DNS 结构
 
@@ -21,7 +21,7 @@ flowchart LR
 
 | 项目 | 默认值 |
 | :--- | :--- |
-| WAN (`eth0`) | DHCP；预置 `/etc/ppp/peers/wan`（`mtu/mru 1492` + LCP 保活重拨），可切 PPPoE |
+| WAN (`eth0`) | PPPoE 拨号，出口为 `ppp0`。拨号配置在 `/etc/ppp/peers/wan` |
 | LAN (`eth1`) | `192.168.5.1/24` + `fd00:2000:1108:5::1/64`（DHCP `.10–.200`，租期 `12h`，无状态 IPv6 RA） |
 | DNS 链路 | `dnsmasq (:53)` → `smartdns (:6053)`，转发配置在 `/etc/dnsmasq.conf` |
 | SSH | `root@192.168.5.1:22`，初始密码 `admin`，允许密钥与密码登录，默认 Shell 为 `/bin/bash` |
@@ -58,13 +58,13 @@ DDR TPL 和 ATF `BL31` 在编译时从 `rockchip-linux/rkbin` 取最新版。内
 
 ### DNS 与冷启动对时
 
-`smartdns` 和 `dnsmasq` 默认自启，SmartDNS 的 OpenRC 脚本通过 `before dnsmasq` 声明启动顺序。本机 `/etc/resolv.conf` 锁在 `127.0.0.1`，并通过 `/etc/udhcpc/udhcpc.conf` 禁止 WAN 口 DHCP 改写。`dnsmasq` 只监听 `eth1`（`bind-dynamic`），开了 `stop-dns-rebind`（保留 `rebind-localhost-ok`）、`domain-needed` 和 `bogus-priv`。
+`smartdns` 和 `dnsmasq` 默认自启，SmartDNS 的 OpenRC 脚本通过 `before dnsmasq` 声明启动顺序。本机通过 `/etc/resolv.conf` 使用 `127.0.0.1` 解析域名。`dnsmasq` 在 `eth1` 和回环接口上监听，开了 `stop-dns-rebind`（保留 `rebind-localhost-ok`）、`domain-needed` 和 `bogus-priv`。
 
 SmartDNS 用 UDP 解析 DoH 上游自身的域名，常规查询走阿里云和腾讯 DNSPod 的 DoH。TLS 证书校验依赖系统时间，当前 chrony 使用域名，冷启动时由板载 RTC 提供初始时间。
 
 ### 防火墙、内核参数与队列
 
-- **`nftables`**：`input` / `forward` 默认 `drop`。放行 `LAN_IF` 与 `TUN_IF`（`genshin` / `Meta` / `mihomo` / `tun*` / `utun*`），WAN 侧必要 ICMP / ICMPv6 限速 `10/second`。为了兼容 Mihomo TUN，去掉了 `flowtable` 流卸载；`WAN_IF` 同时匹配 `{ "eth0", "ppp0" }`（PPPoE 模板在构建期自动匹配 `pppoe.so` 或 `rp-pppoe.so`），带 TCP MSS 钳制和 `fd00::/8` NAT66。规则文件开头只删建 `filter` 和 `nat` 两张表，用 `nft -f` 重载时不会冲掉 Mihomo 自己的表，末尾自动加载 `/etc/nftables.d/*.nft`。
+- **`nftables`**：`input` / `forward` 默认 `drop`。放行 `LAN_IF` 与 `TUN_IF`（`genshin` / `Meta` / `mihomo` / `tun*` / `utun*`），WAN 侧必要 ICMP / ICMPv6 限速 `10/second`。为了兼容 Mihomo TUN，去掉了 `flowtable` 流卸载。`WAN_IF` 指向 `ppp0`，带 TCP MSS 钳制和 `fd00::/8` NAT66。规则文件开头只删建 `filter` 和 `nat` 两张表，用 `nft -f` 重载时不会冲掉 Mihomo 自己的表，末尾自动加载 `/etc/nftables.d/*.nft`。
 - **`sysctl`**：默认开 `BBR + fq`、双栈转发、`accept_ra=2`（开转发后仍接收运营商 RA）、`rp_filter=0`（兼容 TUN / TPROXY 策略路由）、`nf_conntrack_max=102400`、16 MiB 套接字缓冲，调高了 ARP/NDP 邻居表上限，并打开 `tcp_syncookies`、`kptr_restrict=2`、`dmesg_restrict=1` 与硬/软链接保护，关掉 ICMP 重定向和源路由。
 - **CAKE SQM**：默认限速为 `0`（不启用）。开启后上行直接挂 WAN 口（`diffserv4`、`dual-srchost`、`nat`、`ack-filter`），下行经 `ifb4<wan>` 重定向（`besteffort`、`dual-dsthost`、`nat`、`wash`、`ingress`），不影响内网互访速度；PPPoE 重拨由 `/etc/ppp/ip-up.d/90-sqm-cake` 自动重挂。
 - **代理与容器支持**：内核已打开 `TUN`、`NFT_REDIR`、`NFT_TPROXY`、`NFT_SOCKET`，同时编入了 Docker 需要的 `overlayfs`、`veth`、`bridge_netfilter`、完整 `cgroups` / `namespaces` 和 `iptables-nft` 兼容层（不依赖老的 legacy `ip_tables`）。
