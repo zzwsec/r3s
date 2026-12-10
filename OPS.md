@@ -139,11 +139,11 @@ rc-update add mihomo default
 rc-service mihomo start
 ```
 
-3. 把 `dnsmasq` 上游从 SmartDNS（`:6053`）切到 Mihomo（`:1053`）：
+3. 将 `/etc/dnsmasq.conf` 的上游端口从 `6053` 改为 Mihomo 的 `1053`。
 
 ```bash
-sed -i 's/127\.0\.0\.1#6053/127\.0\.0\.1#1053/' /etc/dnsmasq.d/10-upstream.conf
-dnsmasq --test && rc-service dnsmasq restart
+sed -i '/^server=/s/#6053$/#1053/' /etc/dnsmasq.conf &&
+    dnsmasq --test && rc-service dnsmasq restart
 dig @127.0.0.1 google.com A +short
 ```
 
@@ -197,7 +197,7 @@ conntrack -L                      # 连接跟踪明细
 ss -tin                           # 本机 TCP 连接与 BBR 速率 / RTT
 /usr/local/sbin/sqm-cake status   # CAKE 队列延迟、丢包和 ECN 统计
 cat /var/lib/misc/dnsmasq.leases  # 内网 DHCP 租约
-tail -f /var/log/messages         # 系统日志（满 1 MiB 轮转，留 5 份）
+tail -f /var/log/messages         # 系统日志（满 512 KiB 轮转，保留 5 份旧日志）
 ```
 
 在电脑上一条命令打包备份常用配置：

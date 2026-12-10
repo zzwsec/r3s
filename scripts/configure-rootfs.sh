@@ -78,8 +78,7 @@ apply_overlay() {
     set_mode 644 \
         etc/{dnsmasq.conf,motd,resolv.conf} \
         etc/chrony/chrony.conf \
-        etc/conf.d/{dnsmasq,nftables,sqm-cake,syslog} \
-        etc/dnsmasq.d/10-upstream.conf \
+        etc/conf.d/{sqm-cake,syslog} \
         etc/network/interfaces \
         etc/nftables.d/00-readme.nft \
         etc/smartdns/smartdns.conf \

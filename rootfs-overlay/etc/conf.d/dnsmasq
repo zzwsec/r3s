@@ -1,2 +1,0 @@
-# Ensure dnsmasq starts after smartdns
-rc_after="smartdns"

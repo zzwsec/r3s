@@ -23,7 +23,7 @@ flowchart LR
 | :--- | :--- |
 | WAN (`eth0`) | DHCP；预置 `/etc/ppp/peers/wan`（`mtu/mru 1492` + LCP 保活重拨），可切 PPPoE |
 | LAN (`eth1`) | `192.168.5.1/24` + `fd00:2000:1108:5::1/64`（DHCP `.10–.200`，租期 `12h`，无状态 IPv6 RA） |
-| DNS 链路 | `dnsmasq (:53)` → `smartdns (:6053)`，转发配置在 `/etc/dnsmasq.d/10-upstream.conf` |
+| DNS 链路 | `dnsmasq (:53)` → `smartdns (:6053)`，转发配置在 `/etc/dnsmasq.conf` |
 | SSH | `root@192.168.5.1:22`，初始密码 `admin`，允许密钥与密码登录，默认 Shell 为 `/bin/bash` |
 | 串口 | `ttyS2`（3-pin Debug UART2），`1500000 8N1` |
 | 时区 / NTP | `Asia/Singapore`；`ntp.aliyun.com`、`ntp.tencent.com`、`ntp.ntsc.ac.cn`（同步写入板载 RTC） |
@@ -46,8 +46,6 @@ SD 卡不拆 `boot` 分区，也不带 initramfs。Rockchip SDMMC 和 `ext4` 驱
 
 第一次通电时，`boot` 阶段的 `grow-root` 会确认根分区在磁盘末尾，然后把备份 GPT 移到卡尾、在线扩分区并跑 `resize2fs`，最后写下 `/var/lib/grow-root.done` 并把自己移出 `boot` 启动项。
 
-为了少磨 SD 卡，根分区挂载带了 `noatime,nodiratime,commit=60`，`/tmp` 用 `tmpfs`（上限 25% 内存）。`/var/log` 仍落在卡上方便查问题，但 `syslogd` 设了 `-s 1024 -b 5`，单文件满 1 MiB 自动轮转，最多留 5 份。
-
 内核升级通过内置的 `/usr/local/sbin/upgrade-kernel` 完成：拉取最新独立内核包并校验 `.sha256`，先写好 `/boot/Image-<ver>`、`/boot/dtbs-<ver>` 和 `/lib/modules/<ver>-r3s`，再原子替换 `extlinux.conf`，同时把当前正在跑的内核留作 `alpine-prev` 回退项，并顺手清掉更早的旧版本。默认不许降级，升级完也不自动重启。
 
 ## 🌐 硬件、网络与服务
@@ -60,7 +58,7 @@ DDR TPL 和 ATF `BL31` 在编译时从 `rockchip-linux/rkbin` 取最新版。内
 
 ### DNS 与冷启动对时
 
-`smartdns` 和 `dnsmasq` 默认自启，顺序由 `before dnsmasq` 与 `/etc/conf.d/dnsmasq` 里的 `rc_after="smartdns"` 固定。本机 `/etc/resolv.conf` 锁在 `127.0.0.1`，并通过 `/etc/udhcpc/udhcpc.conf` 禁止 WAN 口 DHCP 改写。`dnsmasq` 只监听 `eth1`（`bind-dynamic`），开了 `stop-dns-rebind`（保留 `rebind-localhost-ok`）、`domain-needed` 和 `bogus-priv`。
+`smartdns` 和 `dnsmasq` 默认自启，SmartDNS 的 OpenRC 脚本通过 `before dnsmasq` 声明启动顺序。本机 `/etc/resolv.conf` 锁在 `127.0.0.1`，并通过 `/etc/udhcpc/udhcpc.conf` 禁止 WAN 口 DHCP 改写。`dnsmasq` 只监听 `eth1`（`bind-dynamic`），开了 `stop-dns-rebind`（保留 `rebind-localhost-ok`）、`domain-needed` 和 `bogus-priv`。
 
 SmartDNS 用 UDP 解析 DoH 上游自身的域名，常规查询走阿里云和腾讯 DNSPod 的 DoH。TLS 证书校验依赖系统时间，当前 chrony 使用域名，冷启动时由板载 RTC 提供初始时间。
 
