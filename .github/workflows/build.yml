@@ -3,8 +3,8 @@ name: Build NanoPi R3S Alpine Image
 on:
   workflow_dispatch:
   schedule:
-    # UTC 20:00 = Asia/Shanghai 04:00 (daily)
-    - cron: "0 20 * * *"
+    - cron: "0 4 * * *"
+      timezone: "Asia/Singapore"
 
 permissions:
   contents: read
@@ -18,8 +18,11 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       linux: ${{ steps.upstream.outputs.linux }}
+      linux_source: ${{ steps.upstream.outputs.linux_source }}
       alpine: ${{ steps.upstream.outputs.alpine }}
       release_tag: ${{ steps.upstream.outputs.release_tag }}
+      image_archive: ${{ steps.upstream.outputs.image_archive }}
+      kernel_archive: ${{ steps.upstream.outputs.kernel_archive }}
       build: ${{ steps.upstream.outputs.build }}
     steps:
       - name: Checkout repository
@@ -43,8 +46,8 @@ jobs:
       DIST_DIR: ${{ github.workspace }}/dist
       ALPINE_VERSION: ${{ needs.versions.outputs.alpine }}
       LINUX_VERSION: ${{ needs.versions.outputs.linux }}
-      # Pinned bootloader version (verified for NanoPi R3S; no need to chase latest)
-      UBOOT_VERSION: v2026.10
+      IMAGE_ARCHIVE: ${{ needs.versions.outputs.image_archive }}
+      KERNEL_ARCHIVE: ${{ needs.versions.outputs.kernel_archive }}
       ROOT_PARTUUID: 52335300-0000-4000-8000-000000000001
     steps:
       - name: Checkout repository
@@ -52,8 +55,8 @@ jobs:
 
       - name: Install native ARM64 build dependencies
         run: |
-          sudo apt update
-          sudo apt install -y --no-install-recommends \
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ca-certificates cpio curl device-tree-compiler \
             e2fsprogs fdisk file flex gawk gdisk git kmod libelf-dev libfdt-dev \
             libgnutls28-dev libncurses-dev libssl-dev lz4 openssl pahole perl \
@@ -61,6 +64,9 @@ jobs:
             unzip util-linux uuid-dev xxd xz-utils zstd
 
       - name: Build U-Boot and Linux kernel
+        id: build_boot
+        env:
+          LINUX_SOURCE_VERSION: ${{ needs.versions.outputs.linux_source }}
         run: bash scripts/build-boot.sh
 
       - name: Prepare image workspace
@@ -76,7 +82,7 @@ jobs:
       - name: Configure router root filesystem
         env:
           HOSTNAME: nanopi-r3s
-          TIMEZONE: Asia/Shanghai
+          TIMEZONE: Asia/Singapore
           ROOT_PASSWORD: admin
           GITHUB_REPO: ${{ github.repository }}
         run: sudo -E bash scripts/configure-rootfs.sh
@@ -93,18 +99,17 @@ jobs:
       - name: Verify release assets
         working-directory: dist
         run: |
-          sha256sum -c SHA256SUMS
-          sha256sum -c "nanopi-r3s-linux-${LINUX_VERSION}.tar.xz.sha256"
+          sha256sum -c "${IMAGE_ARCHIVE}.sha256" "${KERNEL_ARCHIVE}.sha256"
 
       - name: Upload build artifacts
         uses: actions/upload-artifact@v6
         with:
-          name: nanopi-r3s-alpine-${{ env.ALPINE_VERSION }}-linux-${{ env.LINUX_VERSION }}
+          name: nanopi-r3s-${{ env.ALPINE_VERSION }}-${{ env.LINUX_VERSION }}
           path: |
-            dist/nanopi-r3s-alpine-*.img.xz
-            dist/nanopi-r3s-linux-*.tar.xz
-            dist/nanopi-r3s-linux-*.tar.xz.sha256
-            dist/SHA256SUMS
+            dist/${{ env.IMAGE_ARCHIVE }}
+            dist/${{ env.IMAGE_ARCHIVE }}.sha256
+            dist/${{ env.KERNEL_ARCHIVE }}
+            dist/${{ env.KERNEL_ARCHIVE }}.sha256
           retention-days: 14
           if-no-files-found: error
 
@@ -113,21 +118,32 @@ jobs:
         with:
           tag_name: ${{ needs.versions.outputs.release_tag }}
           target_commitish: ${{ github.sha }}
-          name: "R3S Alpine ${{ env.ALPINE_VERSION }} Linux ${{ env.LINUX_VERSION }}"
+          name: "NanoPi R3S · Alpine ${{ env.ALPINE_VERSION }} · Linux ${{ env.LINUX_VERSION }}"
           body: |
-            ### NanoPi R3S Alpine Linux Router Image
+            ### 镜像版本
 
-            - **Alpine Linux**: `${{ env.ALPINE_VERSION }}`
-            - **Linux Kernel**: `${{ env.LINUX_VERSION }}-r3s`
-            - **U-Boot**: `${{ env.UBOOT_VERSION }}`（固定已验证版本，无需跟随上游追新）
-            - **RootFS**: 单分区 `ext4`（首次开机自动扩展至整张 SD 卡）
-            - **Default Network**: WAN `eth0` (DHCP) / LAN `eth1` (`192.168.5.1/24`, `fd00:2000:1108:5::1/64`)
-            - **Default DNS**: `dnsmasq (:53) -> smartdns (:6053)`（开机自启）
-            - **Default SSH**: `ssh root@192.168.5.1`（初始密码 `admin`，允许密钥与密码登录）
-            - **Kernel Upgrade**: 路由器内可直接运行 `upgrade-kernel` 非交互式拉取最新内核包并原子切换引导
+            | 组件 | 版本 |
+            | --- | --- |
+            | Alpine Linux | `${{ env.ALPINE_VERSION }}` |
+            | Linux 内核 | `${{ env.LINUX_VERSION }}-r3s` |
+            | U-Boot | `${{ steps.build_boot.outputs.uboot_version }}` |
+
+            ### 首次启动
+
+            | 项目 | 默认配置 |
+            | --- | --- |
+            | 存储 | 单个 `ext4` 分区，首次启动时自动扩展至整张 SD 卡。 |
+            | WAN | `eth0` 通过 DHCP 获取地址。 |
+            | LAN | `eth1` 使用 `192.168.5.1/24` 和 `fd00:2000:1108:5::1/64`。 |
+            | DNS | `dnsmasq` 在 53 端口接收查询，转发给 6053 端口上的 `smartdns`。两项服务开机自启。 |
+            | SSH | 使用 `ssh root@192.168.5.1` 登录，支持密钥和密码，初始密码为 `admin`。 |
+
+            ### 内核升级
+
+            在路由器上运行 `upgrade-kernel`，即可更新到最新内核。
           files: |
-            dist/nanopi-r3s-alpine-*.img.xz
-            dist/nanopi-r3s-linux-*.tar.xz
-            dist/nanopi-r3s-linux-*.tar.xz.sha256
-            dist/SHA256SUMS
+            dist/${{ env.IMAGE_ARCHIVE }}
+            dist/${{ env.IMAGE_ARCHIVE }}.sha256
+            dist/${{ env.KERNEL_ARCHIVE }}
+            dist/${{ env.KERNEL_ARCHIVE }}.sha256
           fail_on_unmatched_files: true

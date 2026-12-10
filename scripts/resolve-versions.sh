@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 检测 Linux / Alpine 最新稳定版，决定本次是否需要构建，并写入 $GITHUB_OUTPUT。
+# 检测 Linux / Alpine 最新稳定版，决定本次是否需要构建，并写入 $GITHUB_OUTPUT
 #
 # 上游版本源：
 #   Linux:  https://www.kernel.org/releases.json
@@ -16,14 +16,14 @@ curl_safe() {
     curl -sS --retry 3 --retry-connrefused --connect-timeout 10 --max-time 60 "$@"
 }
 
-# 输出 Linux 最新稳定版；格式不合法（空串、null、含换行等）时 jq 返回非 0。
+# 输出 Linux 最新稳定版；格式不合法（空串、null、含换行等）时 jq 返回非 0
 latest_linux() {
     curl_safe -fL "$KERNEL_FEED" \
         | jq -er '.latest_stable.version | select(test("\\A\\d+(\\.\\d+){1,2}\\z"))'
 }
 
-# 输出 Alpine 最新稳定版（aarch64 minirootfs）。
-# 先落到变量再 grep，避免 grep -m1 提前退出导致 curl 写管道失败、被 pipefail 误判。
+# 输出 Alpine 最新稳定版（aarch64 minirootfs）
+# 先落到变量再 grep，避免 grep -m1 提前退出导致 curl 写管道失败、被 pipefail 误判
 latest_alpine() {
     local alpine_manifest
     alpine_manifest="$(curl_safe -fL "$ALPINE_FEED")" || return 1
@@ -31,7 +31,7 @@ latest_alpine() {
 }
 
 # 用法: release_has_assets <release_json> <asset>...
-# 非草稿，且所有 asset 都处于 uploaded 状态才算完整；缺失项输出到 stderr。
+# 非草稿，且所有 asset 都处于 uploaded 状态才算完整；缺失项输出到 stderr
 release_has_assets() {
     local release_json="$1" missing
     shift
@@ -47,7 +47,7 @@ release_has_assets() {
 }
 
 # 用法: release_is_complete <tag> <asset>...
-# 200 → 检查 assets；404 → 视为尚未发布；其他状态码 → 报错退出。
+# 200 → 检查 assets；404 → 视为尚未发布；其他状态码 → 报错退出
 release_is_complete() {
     local tag="$1" resp code body
     shift
@@ -60,14 +60,14 @@ release_is_complete() {
         -H "Accept: application/vnd.github+json" \
         -H "Authorization: Bearer ${GH_TOKEN}" \
         "${GITHUB_API_URL}/repos/${GITHUB_REPOSITORY}/releases/tags/${tag}")" \
-        || die "请求 GitHub Release 接口失败。"
+        || die "请求 GitHub Release 接口失败"
     code="${resp: -3}"
     body="${resp%???}"
 
     case "$code" in
         200) release_has_assets "$body" "$@" ;;
         404) return 1 ;;
-        *)   die "查询 GitHub Release 失败 (HTTP ${code})。" ;;
+        *)   die "查询 GitHub Release 失败 (HTTP ${code})" ;;
     esac
 }
 
@@ -80,28 +80,32 @@ write_outputs() {
 
 
 main() {
-    local linux alpine tag kernel build=true
+    local linux_source linux alpine tag image kernel build=true
 
-    linux="$(latest_linux)"   || die "无法从 kernel.org 发布清单读取有效的 Linux 最新稳定版。"
-    alpine="$(latest_alpine)" || die "无法从 Alpine 发布清单读取 ARM64 minirootfs 版本。"
+    linux_source="$(latest_linux)" || die "无法从 kernel.org 发布清单读取有效的 Linux 最新稳定版"
+    alpine="$(latest_alpine)" || die "无法从 Alpine 发布清单读取 ARM64 minirootfs 版本"
+    linux="$linux_source"
+    if [[ "${linux#*.}" != *.* ]]; then
+        linux+=".0"
+    fi
     tag="r3s-alpine-${alpine}-linux-${linux}"
+    image="nanopi-r3s-${alpine}-${linux}.img.xz"
     kernel="nanopi-r3s-linux-${linux}.tar.xz"
 
-    # 定时任务在该版本组合已完整发布时跳过，手动触发始终构建。
-    if [[ "${GITHUB_EVENT_NAME:-}" == "schedule" ]] \
-        && release_is_complete "$tag" \
-            "nanopi-r3s-alpine-${alpine}-linux-${linux}.img.xz" \
-            "$kernel" "$kernel.sha256" SHA256SUMS; then
+    # 定时任务在该版本组合已完整发布时跳过，手动触发始终构建
+    if [[ "${GITHUB_EVENT_NAME:-}" == "schedule" ]] && release_is_complete "$tag" \
+            "$image" "$image.sha256" "$kernel" "$kernel.sha256"; then
         build=false
     fi
 
     if [[ "$build" == true ]]; then
         log "构建 Linux ${linux} + Alpine ${alpine}"
     else
-        log "Alpine ${alpine} + Linux ${linux} 已完整发布，跳过本次定时构建。"
+        log "Alpine ${alpine} + Linux ${linux} 已完整发布，跳过本次定时构建"
     fi
 
-    write_outputs linux "$linux" alpine "$alpine" release_tag "$tag" build "$build"
+    write_outputs linux "$linux" linux_source "$linux_source" alpine "$alpine" release_tag "$tag" \
+        image_archive "$image" kernel_archive "$kernel" build "$build"
 }
 
 main "$@"

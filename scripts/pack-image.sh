@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 将根文件系统打包为紧凑 ext4，与 U-Boot 组装成 GPT SD 卡整盘镜像，压缩并生成 SHA256SUMS。
+# 将根文件系统与 U-Boot 组装成 GPT SD 卡镜像，压缩并生成同名 .sha256 文件
 #
 # 必需环境变量: WORK_STAGE ROOTFS_DIR BUILD_DIR DIST_DIR ROOT_PARTUUID ALPINE_VERSION LINUX_VERSION
 # 可选环境变量: EXTRA_ROOTFS_MIB（ext4 额外预留空间，默认 64）
@@ -23,7 +23,7 @@ readonly EXTRA_ROOTFS_MIB="${EXTRA_ROOTFS_MIB:-64}"
 readonly R="$ROOTFS_DIR"
 readonly UBOOT_BIN="$BUILD_DIR/artifacts/u-boot-rockchip.bin"
 readonly ROOTFS_IMG="$WORK_STAGE/rootfs.ext4"
-readonly IMG_NAME="nanopi-r3s-alpine-${ALPINE_VERSION}-linux-${LINUX_VERSION}.img"
+readonly IMG_NAME="nanopi-r3s-${ALPINE_VERSION}-${LINUX_VERSION}.img"
 readonly SD_IMG="$WORK_STAGE/$IMG_NAME"
 
 readonly ROOT_LABEL="alpine-root"
@@ -35,20 +35,20 @@ readonly LINUX_ROOT_ARM64_GUID="B921B045-1DF0-41C3-AF44-4C6F280D3FAE"
 die() { echo "[ERROR] $*" >&2; exit 1; }
 log() { echo "==> [Image] $*"; }
 
-# 用法: sectors_of <file>  输出文件占用的 512 字节扇区数（向上取整）。
+# 用法: sectors_of <file>  输出文件占用的 512 字节扇区数（向上取整）
 sectors_of() {
     local bytes
     bytes="$(stat -c %s "$1")" || return 1
     echo $(( (bytes + 511) / 512 ))
 }
 
-# 用法: write_at <file> <sector>  将文件写入镜像指定扇区，不截断镜像。
+# 用法: write_at <file> <sector>  将文件写入镜像指定扇区，不截断镜像
 write_at() {
     dd if="$1" of="$SD_IMG" bs=512 seek="$2" conv=notrunc status=none
 }
 
 # 1. 生成紧凑 ext4 根文件系统
-# 大小 = 实际占用 + 25% inode/元数据余量 + EXTRA_ROOTFS_MIB + 16 MiB 日志，向上对齐到 4 MiB。
+# 大小 = 实际占用 + 25% inode/元数据余量 + EXTRA_ROOTFS_MIB + 16 MiB 日志，向上对齐到 4 MiB
 build_rootfs_image() {
     local used_kib size_mib rc=0
     read -r used_kib _ < <(du -sk --apparent-size "$R")
@@ -64,7 +64,7 @@ build_rootfs_image() {
 
     # e2fsck: 0 = 无错误，1 = 已修复，>1 = 失败
     e2fsck -fy "$ROOTFS_IMG" > /dev/null 2>&1 || rc=$?
-    (( rc <= 1 )) || die "e2fsck 校验失败 (exit=${rc})。"
+    (( rc <= 1 )) || die "e2fsck 校验失败 (exit=${rc})"
 }
 
 # 2. 组装 GPT SD 卡整盘镜像
@@ -73,7 +73,7 @@ assemble_sd_image() {
     [[ -s "$UBOOT_BIN" ]] || die "缺少 U-Boot 镜像: $UBOOT_BIN"
     uboot_sectors="$(sectors_of "$UBOOT_BIN")"
     (( UBOOT_SECTOR + uboot_sectors <= PART1_START_SECTOR )) \
-        || die "U-Boot (${uboot_sectors} 扇区) 超出分区前留白区。"
+        || die "U-Boot (${uboot_sectors} 扇区) 超出分区前留白区"
     rootfs_sectors="$(sectors_of "$ROOTFS_IMG")"
 
     log "组装 GPT SD 卡整盘镜像 (${IMG_NAME})"
@@ -88,7 +88,7 @@ EOF
 
     write_at "$UBOOT_BIN" "$UBOOT_SECTOR"
     write_at "$ROOTFS_IMG" "$PART1_START_SECTOR"
-    sgdisk -v "$SD_IMG" > /dev/null || die "GPT 分区表校验失败。"
+    sgdisk -v "$SD_IMG" > /dev/null || die "GPT 分区表校验失败"
 }
 
 # 3. 压缩镜像、生成校验文件，并把产物属主交还给 sudo 调用者
@@ -98,7 +98,7 @@ publish_image() {
     xz -T0 -6 -c "$SD_IMG" > "$DIST_DIR/${IMG_NAME}.xz"
     (
         cd "$DIST_DIR"
-        sha256sum "${IMG_NAME}.xz" > SHA256SUMS
+        sha256sum "${IMG_NAME}.xz" > "${IMG_NAME}.xz.sha256"
     )
 
     if [[ -n "${SUDO_UID:-}" && -n "${SUDO_GID:-}" ]]; then

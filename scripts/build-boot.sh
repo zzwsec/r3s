@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# 编译主线 U-Boot 与 Linux 内核/DTB，产出 u-boot-rockchip.bin、kernel-stage 目录及独立内核包。
+# 编译主线 U-Boot 与 Linux 内核/DTB，产出 u-boot-rockchip.bin、kernel-stage 目录及独立内核包
 #
 # 必需环境变量: BASE_DIR BUILD_DIR DIST_DIR LINUX_VERSION
-# 可选环境变量: UBOOT_VERSION
+# 可选环境变量: LINUX_SOURCE_VERSION（上游源码版本，默认与 LINUX_VERSION 相同）
 #
 # 上游参考：
 #   U-Boot:          https://github.com/u-boot/u-boot
@@ -17,12 +17,13 @@ set -euo pipefail
   "${DIST_DIR:?DIST_DIR 未设置}" \
   "${LINUX_VERSION:?LINUX_VERSION 未设置}"
 
-# U-Boot 属于与硬件强绑定的引导固件，固定到已验证版本，不跟随上游追新。
-readonly UBOOT_VERSION="${UBOOT_VERSION:-v2026.10}"
+# U-Boot 属于与硬件强绑定的引导固件，固定到已验证版本，不跟随上游追新
+readonly UBOOT_VERSION="v2026.10"
 readonly UBOOT_REPO="https://github.com/u-boot/u-boot.git"
 readonly UBOOT_DEFCONFIG="nanopi-r3s-rk3566_defconfig"
 readonly RKBIN_REPO="https://github.com/rockchip-linux/rkbin.git"
 readonly LINUX_MIRROR="https://cdn.kernel.org/pub/linux/kernel"
+readonly LINUX_SOURCE_VERSION="${LINUX_SOURCE_VERSION:-$LINUX_VERSION}"
 readonly LOCAL_VER="-r3s"
 readonly DTB="rockchip/rk3566-nanopi-r3s.dtb"
 
@@ -31,7 +32,7 @@ readonly WORK_DIR="$BUILD_DIR/work"
 readonly ARTIFACT_DIR="$BUILD_DIR/artifacts"
 readonly STAGE_DIR="$ARTIFACT_DIR/kernel-stage"
 readonly FRAGMENT="$BASE_DIR/kernel/r3s-router.fragment"
-readonly KERNEL_SRC="$SRC_DIR/linux-${LINUX_VERSION}"
+readonly KERNEL_SRC="$SRC_DIR/linux-${LINUX_SOURCE_VERSION}"
 readonly KERNEL_OUT="$WORK_DIR/linux-${LINUX_VERSION}"
 readonly KERNEL_ARCHIVE="nanopi-r3s-linux-${LINUX_VERSION}.tar.xz"
 JOBS="$(nproc)"
@@ -45,7 +46,7 @@ curl_safe() {
 }
 
 # 用法: latest_file <dir> <glob>
-# 按版本号排序输出最新的匹配文件；无匹配时返回非 0。
+# 按版本号排序输出最新的匹配文件；无匹配时返回非 0
 latest_file() {
     local -a files
     shopt -s nullglob
@@ -63,17 +64,22 @@ build_uboot() {
     local rkbin_src="$SRC_DIR/rkbin"
     local uboot_src="$SRC_DIR/u-boot-${UBOOT_VERSION}"
     local uboot_out="$WORK_DIR/u-boot-${UBOOT_VERSION}"
-    local tpl bl31
+    local uboot_commit tpl bl31
 
     log U-Boot "拉取 Rockchip rkbin (DDR TPL / BL31)"
     git clone --depth 1 "$RKBIN_REPO" "$rkbin_src"
     log U-Boot "拉取主线 U-Boot ${UBOOT_VERSION}"
-    git clone --depth 1 --branch "$UBOOT_VERSION" "$UBOOT_REPO" "$uboot_src"
+    git init --quiet "$uboot_src"
+    git -C "$uboot_src" remote add origin "$UBOOT_REPO"
+    git -C "$uboot_src" fetch --depth 1 origin tag "$UBOOT_VERSION"
+    uboot_commit="$(git -C "$uboot_src" rev-parse --verify "refs/tags/${UBOOT_VERSION}^{commit}")"
+    git -C "$uboot_src" checkout --quiet --detach "$uboot_commit"
+    log U-Boot "已检出提交 $uboot_commit"
 
     tpl="$(latest_file "$rkbin_src/bin/rk35" 'rk3566_ddr_1056MHz_v*.bin')" \
-        || die "未找到 RK3566 DDR TPL 文件。"
+        || die "未找到 RK3566 DDR TPL 文件"
     bl31="$(latest_file "$rkbin_src/bin/rk35" 'rk3568_bl31_v*.elf')" \
-        || die "未找到 RK3568/RK3566 BL31 文件。"
+        || die "未找到 RK3568/RK3566 BL31 文件"
     log U-Boot "使用 TPL=${tpl##*/}, BL31=${bl31##*/}"
 
     log U-Boot "编译 ${UBOOT_DEFCONFIG}"
@@ -81,21 +87,21 @@ build_uboot() {
     make -C "$uboot_src" O="$uboot_out" ARCH=arm "$UBOOT_DEFCONFIG"
     make -C "$uboot_src" O="$uboot_out" ARCH=arm BL31="$bl31" ROCKCHIP_TPL="$tpl" -j"$JOBS"
 
-    [[ -s "$uboot_out/u-boot-rockchip.bin" ]] || die "未生成 u-boot-rockchip.bin。"
+    [[ -s "$uboot_out/u-boot-rockchip.bin" ]] || die "未生成 u-boot-rockchip.bin"
     cp "$uboot_out/u-boot-rockchip.bin" "$ARTIFACT_DIR/"
     log U-Boot "编译完成: $ARTIFACT_DIR/u-boot-rockchip.bin"
 }
 
 # 2. 下载并解压内核源码
 fetch_kernel() {
-    local archive="linux-${LINUX_VERSION}.tar.xz"
-    log Kernel "下载并解压 Linux ${LINUX_VERSION}"
-    curl_safe -fL "${LINUX_MIRROR}/v${LINUX_VERSION%%.*}.x/${archive}" -o "$SRC_DIR/$archive"
+    local archive="linux-${LINUX_SOURCE_VERSION}.tar.xz"
+    log Kernel "下载并解压 Linux ${LINUX_SOURCE_VERSION}"
+    curl_safe -fL "${LINUX_MIRROR}/v${LINUX_SOURCE_VERSION%%.*}.x/${archive}" -o "$SRC_DIR/$archive"
     xz -T0 -dc "$SRC_DIR/$archive" | tar -xf - -C "$SRC_DIR"
     rm -- "$SRC_DIR/$archive"
 }
 
-# 校验 fragment 中所有 =y 选项是否在最终 .config 中生效；未生效项输出到 stderr。
+# 校验 fragment 中所有 =y 选项是否在最终 .config 中生效；未生效项输出到 stderr
 verify_kconfig() {
     local line actual failed=0
     while IFS= read -r line; do
@@ -121,8 +127,8 @@ configure_kernel() {
     )
     kmake olddefconfig
 
-    verify_kconfig || die "内核配置片段校验失败。"
-    log Kernel "Kconfig 片段全部 =y 符号校验通过。"
+    verify_kconfig || die "内核配置片段校验失败"
+    log Kernel "Kconfig 片段全部 =y 符号校验通过"
 }
 
 # 4. 编译 Image、模块与 DTB，并安装到 kernel-stage
@@ -161,7 +167,11 @@ main() {
     build_kernel
     pack_kernel
 
-    log Kernel "编译与独立内核包导出完成 (Linux ${LINUX_VERSION}${LOCAL_VER})。"
+    if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
+        printf 'uboot_version=%s\n' "$UBOOT_VERSION" >> "$GITHUB_OUTPUT"
+    fi
+
+    log Kernel "编译与独立内核包导出完成 (Linux ${LINUX_VERSION}${LOCAL_VER})"
 }
 
 main "$@"

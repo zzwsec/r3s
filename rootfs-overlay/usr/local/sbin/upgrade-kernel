@@ -1,22 +1,20 @@
 #!/bin/sh
-# 从 GitHub Releases 拉取最高版本的 nanopi-r3s-linux-*.tar.xz，校验后以带版本号路径安装，
-# 原子切换 extlinux 默认引导项，并保留当前运行内核作为回退项。
+# Download and verify the latest R3S kernel package from GitHub Releases
+# Install to versioned paths and keep the running kernel as an extlinux fallback
 #
-# 运行环境: Alpine (BusyBox ash)，仅使用 POSIX sh 语法（不用 [[ ]]、数组、<<<、进程替换）。
-# 环境变量: R3S_REPO（覆盖默认仓库 owner/repo）、GITHUB_TOKEN（可选，提高 API 配额）
+# Runs on Alpine with BusyBox ash
 #
-# 上游参考：
 #   GitHub Releases REST API: https://docs.github.com/en/rest/releases/releases
 #
-# BusyBox ash / dash 均支持 local，虽非 POSIX 标准但可安全使用。
 # shellcheck disable=SC3043
 set -eu
 export LC_ALL=C
 
-# 构建时由 configure-rootfs.sh 替换此行
+# Set by configure-rootfs.sh at build time
 DEFAULT_REPO="__GITHUB_REPO__"
 
 readonly REPO="${R3S_REPO:-$DEFAULT_REPO}"
+readonly GITHUB_PROXY="${R3S_GITHUB_PROXY:-}"
 readonly STATE_DIR="/var/lib/r3s-kernel"
 readonly STATE_FILE="${STATE_DIR}/installed_version"
 readonly EXTLINUX_CONF="/boot/extlinux/extlinux.conf"
@@ -28,7 +26,7 @@ readonly BOOTARGS_EXTRA="rootfstype=ext4 rootwait rw console=ttyS2,1500000n8 net
 FORCE=0
 ALLOW_DOWNGRADE=0
 TMP_DIR=""
-PREV_ENTRY=""   # 写入 extlinux 的回退项内核版本，为空表示未生成
+PREV_ENTRY=""
 
 die() { echo "[ERROR] $*" >&2; exit 1; }
 log() { echo "==> [Kernel] $*"; }
@@ -38,12 +36,12 @@ usage() {
 Usage: upgrade-kernel [--force] [--allow-downgrade]
 
 Options:
-  --force             即使远端版本与已装版本相同也重新安装
-  --allow-downgrade   允许安装低于已装版本的内核
+  --force             Reinstall even if the version is already installed
+  --allow-downgrade   Allow installation of an older kernel
 
 Environment:
-  R3S_REPO            覆盖默认 GitHub 仓库 (owner/repo)
-  GITHUB_TOKEN        附带认证 Token，避免匿名 API 限流
+  R3S_REPO            Override the default GitHub repository (owner/repo)
+  R3S_GITHUB_PROXY    Optional download mirror prefix (e.g. https://gh-proxy.org)
 EOF
 }
 
@@ -51,40 +49,28 @@ curl_safe() {
     curl -sS --retry 3 --retry-connrefused --connect-timeout 10 --speed-limit 1024 --speed-time 30 "$@"
 }
 
-# 用法: api_get <url> [curl 参数]...
-# 有 GITHUB_TOKEN 时附带认证头；用 set -- 拼参数，避免未加引号展开带来的分词问题。
-api_get() {
-    set -- -H "Accept: application/vnd.github+json" "$@"
-    [ -z "${GITHUB_TOKEN:-}" ] || set -- -H "Authorization: Bearer ${GITHUB_TOKEN}" "$@"
-    curl_safe -fL "$@"
+# Prefix download URLs with R3S_GITHUB_PROXY when set
+proxy_url() {
+    local url="$1" proxy="$GITHUB_PROXY"
+    if [ -z "$proxy" ]; then
+        printf '%s\n' "$url"
+        return
+    fi
+    case "$proxy" in
+        http://*|https://*) ;;
+        *) proxy="https://${proxy}" ;;
+    esac
+    printf '%s/%s\n' "${proxy%/}" "$url"
 }
 
-# 用法: is_version <str>  仅接受 X.Y 或 X.Y.Z 形式。
+# Require X.Y.Z; CI normalizes two-part upstream releases (e.g. 7.3 -> 7.3.0) to match uname -r
 is_version() {
-    printf '%s\n' "$1" | grep -Eqx '[0-9]+\.[0-9]+(\.[0-9]+)?'
+    printf '%s\n' "$1" | grep -Eqx '[0-9]+(\.[0-9]+){2}'
 }
 
-# 用法: cmp_ver <a> <b>
-# a == b 返回 0，a > b 返回 1，a < b 返回 2。调用时需写成 `cmp_ver ... || rc=$?`。
-cmp_ver() {
-    awk -v a="$1" -v b="$2" 'BEGIN {
-        na = split(a, va, "."); nb = split(b, vb, ".");
-        n = (na > nb ? na : nb);
-        for (i = 1; i <= n; i++) {
-            xa = (i <= na ? va[i] + 0 : 0);
-            xb = (i <= nb ? vb[i] + 0 : 0);
-            if (xa > xb) exit 1;
-            if (xa < xb) exit 2;
-        }
-        exit 0;
-    }'
-}
-
-# 用法: ver_gt <a> <b>  当版本号 a > b 时返回 0。
+# Return 0 if $1 > $2 using version sort (supported by Alpine BusyBox sort)
 ver_gt() {
-    local rc=0
-    cmp_ver "$1" "$2" || rc=$?
-    [ "$rc" -eq 1 ]
+    [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
 }
 
 parse_args() {
@@ -93,22 +79,22 @@ parse_args() {
             --force)           FORCE=1 ;;
             --allow-downgrade) ALLOW_DOWNGRADE=1 ;;
             -h|--help)         usage; exit 0 ;;
-            *)                 usage >&2; die "未知参数: $arg" ;;
+            *)                 usage >&2; die "Unknown option: $arg" ;;
         esac
     done
 }
 
 check_env() {
-    [ "$(id -u)" -eq 0 ] || die "请以 root 身份运行。"
+    [ "$(id -u)" -eq 0 ] || die "Run this command as root"
     if [ -z "$REPO" ] || [ "$REPO" = "__GITHUB_REPO__" ]; then
-        die "请先通过环境变量 R3S_REPO=owner/repo 指定仓库地址。"
+        die "Set R3S_REPO to owner/repo"
     fi
-    for cmd in curl jq sha256sum tar xz depmod; do
-        command -v "$cmd" > /dev/null 2>&1 || die "缺少依赖命令: $cmd"
+    for cmd in curl jq awk sha256sum tar xz depmod sort; do
+        command -v "$cmd" > /dev/null 2>&1 || die "Required command $cmd is missing"
     done
 }
 
-# 从 Releases JSON 提取正式发布且已上传完成的资源：tag<TAB>name<TAB>url
+# List uploaded assets from published stable releases as TSV (tag, name, url)
 list_uploaded_assets() {
     jq -r '
         .[] | select(.draft == false and .prerelease == false)
@@ -118,8 +104,6 @@ list_uploaded_assets() {
     ' "$1"
 }
 
-# 用法: parse_pkg_version <asset_name>
-# 若文件名形如 nanopi-r3s-linux-<ver>.tar.xz 且 <ver> 合法，输出版本号并返回 0。
 parse_pkg_version() {
     local ver
     case "$1" in
@@ -132,22 +116,20 @@ parse_pkg_version() {
     esac
 }
 
-# 用法: find_asset_url <assets_tsv> <tag> <name>
-# 在同一 Release 下查找指定资源的下载地址；未找到时输出空串。
 find_asset_url() {
     awk -F '\t' -v tag="$2" -v name="$3" \
         '$1 == tag && $2 == name { print $3; exit }' "$1"
 }
 
-# 查询 Releases，选出版本号最高的可用内核包，设置 NEW_VER PKG_NAME PKG_URL SHA_URL。
+# Select the highest kernel version that has a matching .sha256 asset in the same release
 find_latest_release() {
     local releases="$TMP_DIR/releases.json" assets="$TMP_DIR/assets.tsv"
     local tab tag name pkg_url sha_url ver
 
-    api_get "https://api.github.com/repos/${REPO}/releases?per_page=100" -o "$releases" \
-        || die "请求 GitHub Releases 接口失败。"
+    curl_safe -fL "https://api.github.com/repos/${REPO}/releases?per_page=100" -o "$releases" \
+        || die "Failed to fetch GitHub releases"
     list_uploaded_assets "$releases" > "$assets" \
-        || die "解析 Releases 数据失败。"
+        || die "Failed to read GitHub release data"
 
     NEW_VER=""
     tab="$(printf '\t')"
@@ -164,11 +146,10 @@ find_latest_release() {
         fi
     done < "$assets"
 
-    [ -n "$NEW_VER" ] || die "未在 Releases 中找到可用的 nanopi-r3s-linux-*.tar.xz 与对应 .sha256。"
+    [ -n "$NEW_VER" ] || die "No release contains a kernel package and its matching .sha256 file"
 }
 
-# 设置 RUNNING_KVER RUNNING_VER INSTALLED_VER。
-# 磁盘已装版本优先取状态文件（升级后未重启时与运行版本不同），否则取运行版本。
+# Prefer the state file over uname -r when a previous upgrade is pending reboot
 detect_local_versions() {
     local saved=""
     RUNNING_KVER="$(uname -r)"
@@ -181,38 +162,34 @@ detect_local_versions() {
     fi
 }
 
-# 返回 0 表示需要安装，返回 1 表示已是最新无需操作；拒绝降级时直接退出。
+# Return 1 to skip a reinstall and abort on a disallowed downgrade
 need_upgrade() {
-    local rc=0
-    cmp_ver "$NEW_VER" "$INSTALLED_VER" || rc=$?
-    case "$rc" in
-        0) [ "$FORCE" -eq 1 ] ;;
-        1) return 0 ;;
-        2) [ "$ALLOW_DOWNGRADE" -eq 1 ] \
-               || die "远端最高版本 (${NEW_VER}) 低于当前已装版本 (${INSTALLED_VER})，已拒绝降级（如需降级请加 --allow-downgrade）。" ;;
-        *) die "版本比较失败: ${NEW_VER} vs ${INSTALLED_VER}" ;;
-    esac
+    if [ "$NEW_VER" = "$INSTALLED_VER" ]; then
+        [ "$FORCE" -eq 1 ]
+    elif [ "$ALLOW_DOWNGRADE" -ne 1 ] && ver_gt "$INSTALLED_VER" "$NEW_VER"; then
+        die "Downgrade from ${INSTALLED_VER} to ${NEW_VER} requires --allow-downgrade"
+    fi
 }
 
-# 下载、校验并解压内核包到 $TMP_DIR/extract
 fetch_package() {
     local sha="${PKG_NAME}.sha256"
-    log "下载 ${PKG_NAME}"
-    curl_safe -fL "$PKG_URL" -o "$TMP_DIR/$PKG_NAME" || die "下载内核包失败。"
-    curl_safe -fL "$SHA_URL" -o "$TMP_DIR/$sha" || die "下载校验文件失败。"
-    (cd "$TMP_DIR" && sha256sum -c "$sha") || die "内核包校验失败。"
+    log "Downloading ${PKG_NAME}"
+    curl_safe -fL "$(proxy_url "$PKG_URL")" -o "$TMP_DIR/$PKG_NAME" \
+        || die "Failed to download the kernel package"
+    curl_safe -fL "$(proxy_url "$SHA_URL")" -o "$TMP_DIR/$sha" \
+        || die "Failed to download the checksum file"
+    (cd "$TMP_DIR" && sha256sum -c "$sha") || die "Kernel package checksum verification failed"
 
     mkdir -p "$TMP_DIR/extract"
     tar -xJf "$TMP_DIR/$PKG_NAME" -C "$TMP_DIR/extract"
-    [ -s "$TMP_DIR/extract/boot/Image" ] || die "内核包中缺少 /boot/Image。"
-    [ -s "$TMP_DIR/extract/boot/dtbs/$DTB" ] || die "内核包中缺少 ${DTB##*/}。"
 }
 
-# 1. 以带版本号路径完整写入新内核、设备树与模块，绝不直接覆盖当前正在引导的文件
+# Stage files into versioned paths so currently booted files remain intact
 install_kernel() {
     local src="$TMP_DIR/extract" image="/boot/Image-${NEW_VER}" dtbs="/boot/dtbs-${NEW_VER}"
-    log "安装 ${NEW_VER}${LOCAL_VER} 内核、设备树与模块"
+    log "Installing kernel ${NEW_VER}${LOCAL_VER}, device trees, and modules"
 
+    # Stage to .tmp before renaming to avoid leaving a partial kernel image on failure
     cp -f "$src/boot/Image" "${image}.tmp"
     mv -f "${image}.tmp" "$image"
 
@@ -231,7 +208,6 @@ install_kernel() {
     fi
 }
 
-# 用法: extlinux_entry <label> <version> <partuuid>
 extlinux_entry() {
     cat <<EOF
 
@@ -242,16 +218,17 @@ label $1
 EOF
 }
 
-# 2. 生成新 extlinux.conf（默认指向新版，保留当前运行版本作为回退项）并原子替换
+# Atomically update extlinux.conf with the new default and optional fallback
 switch_boot() {
     local partuuid="" tmp="${EXTLINUX_CONF}.tmp"
 
-    # 沿用现有配置中的 PARTUUID，读取不到时使用出厂默认值
+    # Reuse the existing PARTUUID when available
     if [ -r "$EXTLINUX_CONF" ]; then
         partuuid="$(sed -nE 's/.*root=PARTUUID=([^[:space:]]+).*/\1/p' "$EXTLINUX_CONF" | head -n 1)"
     fi
     partuuid="${partuuid:-$DEFAULT_PARTUUID}"
 
+    # Add a fallback entry only if the running kernel differs and its boot files exist
     PREV_ENTRY=""
     if [ "$RUNNING_VER" != "$NEW_VER" ] \
         && [ -s "/boot/Image-${RUNNING_VER}" ] \
@@ -266,17 +243,18 @@ switch_boot() {
         [ -z "$PREV_ENTRY" ] || extlinux_entry alpine-prev "$RUNNING_VER" "$partuuid"
     } > "$tmp"
 
+    [ -s "$tmp" ] || die "Failed to generate extlinux.conf"
+    # Flush data before rename to reduce power-loss corruption risk
     sync
     mv -f "$tmp" "$EXTLINUX_CONF"
 }
 
-# 用法: prune <path-prefix> <keep>...
-# 删除 <prefix>* 中后缀不在保留列表里的文件或目录。
+# Remove paths with the given prefix except for the listed suffixes
 prune() {
     local prefix="$1" path name keep
     shift
     for path in "$prefix"*; do
-        [ -e "$path" ] || continue
+        [ -e "$path" ] || [ -L "$path" ] || continue
         name="${path#"$prefix"}"
         for keep in "$@"; do
             [ "$name" = "$keep" ] && continue 2
@@ -285,35 +263,38 @@ prune() {
     done
 }
 
-# 3. 引导切换完成后，清理既非当前运行版本也非新安装版本的旧内核、设备树与模块
+# Run only after switch_boot succeeds; keep both the running and newly installed versions
 cleanup_old() {
-    log "清理旧版本内核文件"
+    log "Removing old kernel files"
     prune /boot/Image- "$RUNNING_VER" "$NEW_VER"
     prune /boot/dtbs- "$RUNNING_VER" "$NEW_VER"
     prune /lib/modules/ "$RUNNING_KVER" "${NEW_VER}${LOCAL_VER}"
 }
 
+# Record installed version atomically so repeated runs before reboot do not re-download
 save_state() {
+    local tmp="${STATE_FILE}.tmp"
     mkdir -p "$STATE_DIR"
-    printf '%s\n' "$NEW_VER" > "$STATE_FILE"
+    printf '%s\n' "$NEW_VER" > "$tmp"
     sync
+    mv -f "$tmp" "$STATE_FILE"
 }
-
 
 main() {
     parse_args "$@"
     check_env
 
     TMP_DIR="$(mktemp -d /tmp/r3s-kernel-upgrade.XXXXXX)"
+    # Convert INT/TERM into a clean exit so the EXIT trap always removes TMP_DIR
     trap 'rm -rf "$TMP_DIR"' EXIT
     trap 'exit 130' INT TERM
 
     find_latest_release
     detect_local_versions
-    log "运行中: ${RUNNING_KVER} | 磁盘已装: ${INSTALLED_VER}${LOCAL_VER} | 远端最高: ${NEW_VER}${LOCAL_VER}"
+    log "Running ${RUNNING_KVER} | Installed ${INSTALLED_VER}${LOCAL_VER} | Available ${NEW_VER}${LOCAL_VER}"
 
     if ! need_upgrade; then
-        log "磁盘内核已是最新版本，无需重复升级。"
+        log "The latest kernel is already installed"
         exit 0
     fi
 
@@ -324,9 +305,9 @@ main() {
     save_state
 
     if [ -n "$PREV_ENTRY" ]; then
-        log "已原子切换引导至 ${NEW_VER}${LOCAL_VER}（保留 ${PREV_ENTRY} 回退项，未重启；重启后生效）。"
+        log "Reboot to load kernel ${NEW_VER}${LOCAL_VER}. Fallback kernel ${PREV_ENTRY} retained"
     else
-        log "已原子切换引导至 ${NEW_VER}${LOCAL_VER}（无可用回退项，未重启；重启后生效）。"
+        log "Reboot to load kernel ${NEW_VER}${LOCAL_VER}. No fallback kernel available"
     fi
 }
 

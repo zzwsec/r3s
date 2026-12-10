@@ -2,15 +2,17 @@
 
 ## 1. 写卡与首次登录
 
-建议用 A1 / A2 级别的 MicroSD 卡（8 GB 以上）。把 `nanopi-r3s-alpine-*.img.xz` 和 `SHA256SUMS` 下载到同一目录，校验后写卡：
+把 `nanopi-r3s-<Alpine 版本>-<内核版本>.img.xz` 和对应的 `.img.xz.sha256` 文件下载到同一目录，校验后写卡：
 
 - **图形工具**：用 **balenaEtcher**、**Raspberry Pi Imager** 或 **Rufus** 直接选 `.img.xz` 写入，不用提前解压。
 - **Linux 命令行**：
 
 ```bash
-sha256sum -c SHA256SUMS
-sudo umount /dev/sdX* 2>/dev/null || true
-xz -dc nanopi-r3s-alpine-*.img.xz | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
+image='nanopi-r3s-<Alpine 版本>-<内核版本>.img.xz'
+sha256sum -c "${image}.sha256" && {
+    sudo umount /dev/sdX* 2>/dev/null || true
+    xz -dc -- "$image" | sudo dd of=/dev/sdX bs=4M conv=fsync status=progress
+}
 ```
 
 第一次通电建议先拿网线把电脑直连 R3S 的 **LAN 口（`eth1`）**，免得和上级同网段路由器撞 DHCP。插电等 15–30 秒，`grow-root` 会自动扩满根分区（日志在 `/var/log/grow-root.log`）。SSH 初始密码是 `admin`，登上去先改密码：
@@ -54,7 +56,7 @@ chronyc sources
 upgrade-kernel
 ```
 
-脚本会从 GitHub Releases 里找版本号最高的 `nanopi-r3s-linux-*.tar.xz`，校验 `.sha256` 后写到 `/boot/Image-<ver>`、`/boot/dtbs-<ver>/` 和 `/lib/modules/<ver>-r3s` 并跑 `depmod`，最后原子替换 `/boot/extlinux/extlinux.conf`，把当前正在跑的内核留作 `alpine-prev` 回退项。
+脚本会从 GitHub Releases 下载最新的 `nanopi-r3s-linux-*.tar.xz` 并校验 `.sha256`。校验通过后安装内核和模块、更新引导配置，并保留当前内核作为 `alpine-prev` 回退项。
 
 脚本**不会自动 `reboot`**。如果没重启又连升了几版（比如 `1 -> 2 -> 3`），它会靠 `/var/lib/r3s-kernel/installed_version` 记住盘上装过的版本，只留“当前运行版”和“最新安装版”，把中间没用过的版本清掉。挑个方便断网的时间手动 `reboot` 就行。
 
@@ -62,7 +64,6 @@ upgrade-kernel
 - `upgrade-kernel --force`：同版本重新安装；
 - `upgrade-kernel --allow-downgrade`：允许装比当前更低的版本；
 - `R3S_REPO=owner/repo upgrade-kernel`：临时换别的仓库拉包；
-- `GITHUB_TOKEN=ghp_xxx upgrade-kernel`：带上 Token，防匿名请求触发 GitHub API 限流。
 
 ## 4. DHCP 切 PPPoE
 

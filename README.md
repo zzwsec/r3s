@@ -14,8 +14,7 @@ flowchart LR
 
     LAN -.->|"53"| DNSMASQ["dnsmasq"]
     DNSMASQ -.->|"127.0.0.1:6053"| SMARTDNS["SmartDNS"]
-    SMARTDNS -.->|"常规域名"| DOH(["DoH 上游"])
-    SMARTDNS -.->|"NTP 域名 (plain 组)"| UDP(["明文 UDP 上游"])
+    SMARTDNS -.->|"DoH · TCP 443"| DOH(["阿里云 / 腾讯 DNSPod"])
 ```
 
 ## 📋 默认配置
@@ -27,7 +26,7 @@ flowchart LR
 | DNS 链路 | `dnsmasq (:53)` → `smartdns (:6053)`，转发配置在 `/etc/dnsmasq.d/10-upstream.conf` |
 | SSH | `root@192.168.5.1:22`，初始密码 `admin`，允许密钥与密码登录，默认 Shell 为 `/bin/bash` |
 | 串口 | `ttyS2`（3-pin Debug UART2），`1500000 8N1` |
-| 时区 / NTP | `Asia/Shanghai`；`ntp.aliyun.com`、`ntp.tencent.com`、`ntp.ntsc.ac.cn`（同步写入板载 RTC） |
+| 时区 / NTP | `Asia/Singapore`；`ntp.aliyun.com`、`ntp.tencent.com`、`ntp.ntsc.ac.cn`（同步写入板载 RTC） |
 | APK 软件源 | 构建时走官方 `dl-cdn.alpinelinux.org`，封包前切为 `https://mirrors.cernet.edu.cn/alpine/` |
 | 默认自启 (`default`) | `chronyd`、`smartdns`、`dnsmasq`、`sshd` |
 | 预装不自启 | `mihomo`、`nezha-agent`、`sqm-cake` |
@@ -63,7 +62,7 @@ DDR TPL 和 ATF `BL31` 在编译时从 `rockchip-linux/rkbin` 取最新版。内
 
 `smartdns` 和 `dnsmasq` 默认自启，顺序由 `before dnsmasq` 与 `/etc/conf.d/dnsmasq` 里的 `rc_after="smartdns"` 固定。本机 `/etc/resolv.conf` 锁在 `127.0.0.1`，并通过 `/etc/udhcpc/udhcpc.conf` 禁止 WAN 口 DHCP 改写。`dnsmasq` 只监听 `eth1`（`bind-dynamic`），开了 `stop-dns-rebind`（保留 `rebind-localhost-ok`）、`domain-needed` 和 `bogus-priv`。
 
-断电重启时若系统时间还没同步，DoH 会因为证书时间未生效而握手失败，反过来卡死 NTP 域名解析。所以 SmartDNS 里把 NTP 域名单独分到了明文 UDP 的 `plain` 组，先对上时间，普通域名再走 DoH。
+SmartDNS 用 UDP 解析 DoH 上游自身的域名，常规查询走阿里云和腾讯 DNSPod 的 DoH。TLS 证书校验依赖系统时间，当前 chrony 使用域名，冷启动时由板载 RTC 提供初始时间。
 
 ### 防火墙、内核参数与队列
 
@@ -78,15 +77,19 @@ DDR TPL 和 ATF `BL31` 在编译时从 `rockchip-linux/rkbin` 取最新版。内
 
 ## 🤖 自动构建
 
-GitHub Actions 每天上海时间 `04:00` 跑一次版本检查，发现当前 Alpine + Linux 版本组合已经发过完整 Release 就直接跳过；手动点 `Run workflow` 则始终按当前最新版构建，同版本组合重复构建会覆盖更新对应 Release 的附件。
+GitHub Actions 每天新加坡时间 `04:00` 跑一次版本检查，发现当前 Alpine + Linux 版本组合已经发过完整 Release 就直接跳过；手动点 `Run workflow` 则始终按当前最新版构建，同版本组合重复构建会覆盖更新对应 Release 的附件。
 
-Release 标题格式为 `R3S Alpine <Alpine 版本> Linux <内核版本>`，Tag 为 `r3s-alpine-<Alpine 版本>-linux-<内核版本>`，产物包含 `.img.xz` 整盘镜像、`SHA256SUMS`、独立内核包 `nanopi-r3s-linux-<版本>.tar.xz` 及其 `.sha256`。
+| 发布信息 | 内容 |
+| --- | --- |
+| Release 标题 | `NanoPi R3S · Alpine <Alpine 版本> · Linux <内核版本>` |
+| Tag | `r3s-alpine-<Alpine 版本>-linux-<内核版本>` |
+| 发布产物 | **完整镜像**：`nanopi-r3s-<Alpine 版本>-<内核版本>.img.xz`（附同名 `.sha256` 校验文件）<br>**独立内核**：`nanopi-r3s-linux-<内核版本>.tar.xz`（附同名 `.sha256` 校验文件） |
 
 | 组件 | 版本策略 | 说明 |
 | :--- | :--- | :--- |
 | Linux 内核 | 跟 `latest_stable` | 取 `kernel.org` 最新稳定版，编译前检查 `kernel/r3s-router.fragment` 里所有 `=y` 项均已生效 |
 | Alpine Linux | 跟 `latest-stable` | 拉官方最新稳定版 `aarch64` `minirootfs` |
-| U-Boot | 固定 `v2026.10` | 写在 `.github/workflows/build.yml` 和 `scripts/build-boot.sh`；只负责初始化 RK3566 和读 `extlinux.conf`，不追新，省得升级踩引导 bug |
+| U-Boot | 固定 `v2026.10` | 版本由 `scripts/build-boot.sh` 指定。U-Boot 负责初始化 RK3566 并读取 `extlinux.conf` |
 
 ## 🗂️ 目录结构
 

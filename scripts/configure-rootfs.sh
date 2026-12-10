@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 配置 Alpine 根文件系统：合入内核与 overlay，生成引导、fstab、主机信息、root 密码与 OpenRC 服务链接。
+# 配置 Alpine 根文件系统：合入内核与 overlay，生成引导、fstab、主机信息、root 密码与 OpenRC 服务链接
 #
 # 必需环境变量: BASE_DIR BUILD_DIR ROOTFS_DIR ROOT_PARTUUID LINUX_VERSION
 # 可选环境变量: HOSTNAME TIMEZONE ROOT_PASSWORD GITHUB_REPO
@@ -16,7 +16,7 @@ readonly KERNEL_STAGE="$BUILD_DIR/artifacts/kernel-stage"
 # Bash 未收到外部导出的 HOSTNAME 时会自动填充宿主机名（未导出），用 printenv 区分真实传参
 HOST_NAME="$(printenv HOSTNAME || true)"
 readonly HOST_NAME="${HOST_NAME:-nanopi-r3s}"
-readonly TIMEZONE="${TIMEZONE:-Asia/Shanghai}"
+readonly TIMEZONE="${TIMEZONE:-Asia/Singapore}"
 readonly GITHUB_REPO="${GITHUB_REPO:-}"
 readonly LAN_IP="192.168.5.1"
 readonly DTB_NAME="rk3566-nanopi-r3s.dtb"
@@ -36,7 +36,7 @@ set_mode() {
 }
 
 # 用法: set_kv <file> <key> <value>
-# 存在 KEY= 行则替换，否则追加。
+# 存在 KEY= 行则替换，否则追加
 set_kv() {
     local file="$1" key="$2" value="$3"
     if grep -q "^${key}=" "$file"; then
@@ -176,14 +176,14 @@ EOF
 }
 
 # 6. 写入 root 密码哈希（默认 admin，允许密钥与密码登录）
-# 先落到变量再写回，避免边读边写同一文件。
+# 先落到变量再写回，避免边读边写同一文件
 set_root_password() {
     log "设置 root 密码"
     local hash shadow
-    grep -q '^root:' "$R/etc/shadow" || die "$R/etc/shadow 中缺少 root 条目。"
+    grep -q '^root:' "$R/etc/shadow" || die "$R/etc/shadow 中缺少 root 条目"
 
     hash="$(printf '%s\n' "${ROOT_PASSWORD:-admin}" | openssl passwd -6 -stdin)" \
-        || die "生成 root 密码哈希失败。"
+        || die "生成 root 密码哈希失败"
     unset ROOT_PASSWORD
 
     shadow="$(awk -F: -v OFS=: -v h="$hash" '$1 == "root" {$2 = h} {print}' "$R/etc/shadow")"
@@ -191,7 +191,7 @@ set_root_password() {
 }
 
 # 用法: enable_runlevel <runlevel> <service>...
-# 仅链接 rootfs 中实际存在的服务。
+# 仅链接 rootfs 中实际存在的服务
 enable_runlevel() {
     local runlevel="$1" svc
     shift
@@ -204,7 +204,7 @@ enable_runlevel() {
 }
 
 # 7. 配置 OpenRC 启动服务
-# smartdns 与 dnsmasq 默认自启；mihomo、nezha-agent、sqm-cake 留待刷机后按需启用。
+# smartdns 与 dnsmasq 默认自启；mihomo、nezha-agent、sqm-cake 留待刷机后按需启用
 enable_services() {
     log "配置 OpenRC 服务"
     enable_runlevel sysinit  devfs dmesg mdev hwdrivers
@@ -227,7 +227,7 @@ main() {
     set_root_password
     enable_services
 
-    log "配置完成。"
+    log "配置完成"
 }
 
 main "$@"

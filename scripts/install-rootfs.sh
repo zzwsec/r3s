@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 在私有挂载命名空间中解压 Alpine minirootfs，chroot 安装软件包，并放入附加 ARM64 二进制工具。
+# 在私有挂载命名空间中解压 Alpine minirootfs，chroot 安装软件包，并放入附加 ARM64 二进制工具
 #
 # 必需环境变量: WORK_STAGE ROOTFS_DIR ALPINE_VERSION
 #
@@ -16,7 +16,7 @@ set -euo pipefail
   "${ROOTFS_DIR:?ROOTFS_DIR 未设置}" \
   "${ALPINE_VERSION:?ALPINE_VERSION 未设置}"
 
-# 在私有挂载命名空间中重新执行自身：其中的 bind/proc 挂载随进程退出自动释放，不污染宿主。
+# 在私有挂载命名空间中重新执行自身：其中的 bind/proc 挂载随进程退出自动释放，不污染宿主
 if [[ -z "${_R3S_MOUNT_NS:-}" ]]; then
     exec unshare --mount --propagation private \
         env _R3S_MOUNT_NS=1 bash "${BASH_SOURCE[0]}" "$@"
@@ -61,7 +61,7 @@ in_rootfs() {
 }
 
 # 用法: github_latest_tag <owner/repo>
-# 通过 releases/latest 的重定向地址解析最新 tag，不消耗 API 配额。
+# 通过 releases/latest 的重定向地址解析最新 tag，不消耗 API 配额
 github_latest_tag() {
     local url tag
     url="$(curl_safe -fL -o /dev/null -w '%{url_effective}' "$GH/$1/releases/latest")" || return 1
@@ -78,7 +78,7 @@ extract_minirootfs() {
     log "下载并校验 Alpine ${ALPINE_VERSION} (ARM64) minirootfs"
     fetch "$url" "$WORK_STAGE/$archive"
     fetch "${url}.sha256" "$WORK_STAGE/${archive}.sha256"
-    (cd "$WORK_STAGE" && sha256sum -c "${archive}.sha256") || die "minirootfs 校验失败。"
+    (cd "$WORK_STAGE" && sha256sum -c "${archive}.sha256") || die "minirootfs 校验失败"
 
     mkdir -p "$R"
     tar --numeric-owner -xzpf "$WORK_STAGE/$archive" -C "$R"
@@ -114,7 +114,7 @@ install_binaries() {
         "$R/etc/smartdns/smartdns.conf.example"
 
     # Mihomo（资源文件名带版本号，需先解析 tag）
-    mihomo_tag="$(github_latest_tag MetaCubeX/mihomo)" || die "无法解析 Mihomo 最新版本。"
+    mihomo_tag="$(github_latest_tag MetaCubeX/mihomo)" || die "无法解析 Mihomo 最新版本"
     curl_safe -fL "$GH/MetaCubeX/mihomo/releases/download/${mihomo_tag}/mihomo-linux-arm64-${mihomo_tag}.gz" \
         | gzip -dc > "$R/usr/bin/mihomo"
 
@@ -137,7 +137,7 @@ install_binaries() {
 }
 
 # 用法: add_system_user <name> <home>
-# 由 BusyBox 分配系统账号的 UID 和 GID。
+# 由 BusyBox 分配系统账号的 UID 和 GID
 add_system_user() {
     in_rootfs /bin/busybox addgroup -S "$1"
     in_rootfs /bin/busybox adduser -S -D -H -h "$2" -s /sbin/nologin -G "$1" "$1"
@@ -160,7 +160,7 @@ main() {
     install_packages
     install_binaries
     create_service_users
-    log "Alpine ${ALPINE_VERSION} 根文件系统安装完成。"
+    log "Alpine ${ALPINE_VERSION} 根文件系统安装完成"
 }
 
 main "$@"
