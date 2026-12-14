@@ -1,233 +1,280 @@
 # NanoPi R3S 备忘录
 
-## 1. 写卡与首次登录
+[下载固件](https://github.com/zzwsec/r3s/releases/latest) · [接线与默认配置](README.md)
 
-把 `nanopi-r3s-<Alpine 版本>-<内核版本>.img.xz` 和对应的 `.img.xz.sha256` 文件下载到同一目录，校验后写卡：
+## 💾 写卡与登录
 
-- **图形工具**：用 **balenaEtcher**、**Raspberry Pi Imager** 或 **Rufus** 直接选 `.img.xz` 写入，不用提前解压。
-- **Linux 命令行**：
+用 Raspberry Pi Imager 或 balenaEtcher 将 `.img.xz` 写入 microSD。首次启动自动扩容。
+
+<details>
+<summary>Linux 命令行写卡</summary>
+
+同名 `.sha256` 放在镜像旁。先卸载卡上所有分区，`disk` 填整盘设备，写入会覆盖全盘。
 
 ```bash
 (
     set -eo pipefail
-    image='nanopi-r3s-<Alpine 版本>-<内核版本>.img.xz'
-    disk=/dev/sdX  # 改成 SD 卡的整盘设备
+    image='nanopi-r3s-<alpine>-<linux>.img.xz'
+    disk=/dev/sdX
     sha256sum -c "${image}.sha256"
-    devices=$(lsblk -lnpo NAME "$disk" | tac)
-    for dev in $devices; do
-        if findmnt -rn -S "$dev" >/dev/null; then
-            sudo umount --all-targets "$dev"
-        fi
-    done
-    xz -dc -- "$image" | sudo dd of="$disk" bs=4M conv=fsync status=progress
+    xz -dc "$image" | sudo dd of="$disk" bs=4M conv=fsync status=progress
 )
 ```
 
-第一次通电建议先拿网线把电脑直连 R3S 的 **LAN 口（`eth1`）**，免得和上级同网段路由器撞 DHCP。插电等 15–30 秒，`grow-root` 会自动扩满根分区（日志在 `/var/log/grow-root.log`）。SSH 初始密码是 `admin`，登上去先改密码：
+</details>
 
-```bash
-ssh root@192.168.5.1
-passwd
-```
+电脑接 `eth1`，执行 `ssh root@192.168.5.1`。初始密码 `admin`，登录后用 `passwd` 修改。
 
-## 2. 上机检查
+<details>
+<summary>检查扩容、网口与服务</summary>
 
-```bash
-# 系统信息、内核版本、BBR + FQ
-fastfetch
-uname -r                                  # 带 -r3s 后缀
-sysctl net.ipv4.tcp_congestion_control    # bbr
-sysctl net.core.default_qdisc             # fq
-
-# 根分区扩容结果
+```sh
+uname -r
 df -h /
 cat /var/log/grow-root.log
-
-# 物理网口对应关系（eth0=fe010000.ethernet，eth1=PCIe r8169）与协商速率
-readlink -f /sys/class/net/eth0/device /sys/class/net/eth1/device
 ip -br addr
-ethtool eth0 | grep -E 'Speed|Duplex|Link detected'
-ethtool eth1 | grep -E 'Speed|Duplex|Link detected'
-
-# 服务、防火墙与 NTP
+for nic in eth0 eth1; do
+    readlink -f "/sys/class/net/$nic/device"
+    ethtool "$nic" | grep -E 'Speed|Duplex|Link detected'
+done
 rc-status
-nft list ruleset
 chronyc sources
+nft list ruleset
 ```
 
-## 3. 单独升级内核
+</details>
 
-构建时已经把当前 GitHub 仓库名写进了 `/usr/local/sbin/upgrade-kernel`，在路由器上直接跑：
+## 🔌 网络模式
 
-```bash
-upgrade-kernel
-```
+| 模式 | `eth0` | `eth1` | LAN DHCP |
+| --- | --- | --- | --- |
+| PPPoE（默认） | 拨号，出口 `ppp0` | `192.168.5.1` | R3S |
+| DHCP | 向上级获取 IPv4 | `192.168.5.1` | R3S |
+| 旁路由（仅 IPv4） | 停用 | `192.168.5.2` | 硬路由 |
 
-脚本会从 GitHub Releases 下载最新的 `nanopi-r3s-linux-*.tar.xz` 并校验 `.sha256`。校验通过后安装内核和模块、更新引导配置，并保留当前内核作为 `alpine-prev` 回退项。
+### PPPoE 主路由
 
-脚本**不会自动 `reboot`**。如果没重启又连升了几版（比如 `1 -> 2 -> 3`），它会靠 `/var/lib/r3s-kernel/installed_version` 记住盘上装过的版本，只留“当前运行版”和“最新安装版”，把中间没用过的版本清掉。挑个方便断网的时间手动 `reboot` 就行。
+`eth0` 接光猫。替换以下文件中的占位符，权限保持 `0600`。
 
-常用参数：
-- `upgrade-kernel --force`：同版本重新安装；
-- `upgrade-kernel --allow-downgrade`：允许装比当前更低的版本；
-- `R3S_REPO=owner/repo upgrade-kernel`：临时换别的仓库拉包；
+| 文件 | 填写内容 |
+| --- | --- |
+| [`/etc/ppp/peers/wan`](rootfs-overlay/etc/ppp/peers/wan) | `user` 后的宽带账号 |
+| [`/etc/ppp/chap-secrets`](rootfs-overlay/etc/ppp/chap-secrets) | 同一账号和密码 |
+| [`/etc/ppp/pap-secrets`](rootfs-overlay/etc/ppp/pap-secrets) | 同上 |
 
-## 4. 配置 PPPoE
-
-镜像默认通过 `eth0` 拨号，使用 `ppp0` 出口。从 LAN 口登录后，在 `/etc/ppp/peers/wan` 中填入宽带账号，在 `/etc/ppp/chap-secrets` 和 `/etc/ppp/pap-secrets` 中填入同一账号及密码。这三个文件保持 `0600` 权限。
-
-重新拨号并检查地址和路由。
-
-```bash
-ifdown ppp0
+```sh
+ifdown -f ppp0
 ifup ppp0
-ip addr show dev ppp0
+```
+
+拨号成功后检查地址、默认路由和 DNS。
+
+```sh
+ip -br addr show ppp0
 ip -4 route show default
 ip -6 route show default
-dig +short mirrors.cernet.edu.cn @127.0.0.1
+dig +short @127.0.0.1 mirrors.cernet.edu.cn
 ```
 
-公网 IPv6 取决于运营商在 PPPoE 链路上的配置。仅通过 DHCPv6-PD 提供前缀的线路还需要客户端申请前缀。
+[wan-pre-up](rootfs-overlay/etc/ppp/wan-pre-up) 每次拨号都为 `ppp0` 开启 RA 接收，通过 SLAAC 获取 IPv6 地址。仅提供 DHCPv6-PD 的线路需另配 PD 客户端。
 
-## 5. 开启 CAKE SQM 限速
+### 切换模式
 
-先测出宽带实际能跑到的上/下行带宽，按实测值的 **85%–92%** 填进 `/etc/conf.d/sqm-cake`（家宽一般先限上行就够用，下行看情况开）：
+以下命令适用于默认网段 `192.168.5.0/24`。启用 CAKE 时同步调整[出口参数](#出口参数)。改完执行 `reboot`，用表中的 `eth1` 地址登录。
 
-PPPoE 默认使用 `SQM_DEV="ppp0"` 和 `SQM_OVERHEAD="34"`。
+<details>
+<summary>PPPoE 主路由 → DHCP 主路由</summary>
 
-```bash
+`eth0` 接上级路由器的 LAN，上级网段与 `192.168.5.0/24` 错开。从旁路由切换时，先执行下方切回 PPPoE 的命令，中间不用重启。
+
+```sh
+sed -i '
+  s/^auto ppp0$/#auto ppp0/
+  s/^iface eth0 inet manual$/iface eth0 inet dhcp/
+  s/eth0\.accept_ra=0/eth0.accept_ra=2/
+' /etc/network/interfaces
+sed -i 's/^define WAN_IF = .*/define WAN_IF = "eth0"/' /etc/nftables.nft
+```
+
+重启后用 `ip -br addr show eth0` 检查地址。IPv4 走 DHCP，IPv6 接收上级 RA。本机 DNS 仍为 `127.0.0.1`。
+
+</details>
+
+<details>
+<summary>主路由 → 单口旁路由</summary>
+
+硬路由用 `192.168.5.1`，DHCP 地址池排除 `192.168.5.2`。为避免 IPv6 绕过 R3S，在硬路由上关闭 IPv6（含透传），或只在走旁路由的设备上关闭 IPv6。
+
+电脑直连 R3S 的 `eth1`，执行以下命令。重启后将 `eth1` 接到硬路由的 LAN 口，`eth0` 留空。
+
+```sh
+sed -Ei '
+  s/^auto (eth0|ppp0)$/#&/
+  s/eth1\.accept_ra=0/eth1.disable_ipv6=1/
+  s|192\.168\.5\.1/24|192.168.5.2/24|
+  s|address fd00:2000:1108:5::1/64|gateway 192.168.5.1|
+' /etc/network/interfaces
+sed -i 's/^192\.168\.5\.1 /192.168.5.2 /' /etc/hosts
+sed -i 's/^dhcp-/#off &/;s/^enable-ra$/filter-AAAA/' /etc/dnsmasq.conf
+sed -i 's/^define IPV4_OUT = .*/define IPV4_OUT = $LAN_IF/' \
+    /etc/nftables.nft
+```
+
+若已启用 CAKE，重启前执行 `rc-update del sqm-cake default`。使用 Mihomo 时，将 `ipv6` 和 `dns.ipv6` 都设为 `false`。
+
+R3S 仅转发 IPv4，关闭 DHCP 服务和 RA，dnsmasq 过滤 AAAA。需要走旁路由的设备把 IPv4 网关和 DNS 都设为 `192.168.5.2`，其余设备保持自动获取。
+
+</details>
+
+<details>
+<summary>DHCP 主路由 / 旁路由 → PPPoE 主路由</summary>
+
+从旁路由切回时，电脑临时设为 `192.168.5.3/24`，直连 `eth1` 登录 `192.168.5.2`。原有拨号账号和密码保留。
+
+```sh
+sed -Ei '
+  s/^#auto (eth0|ppp0)$/auto \1/
+  s/^iface eth0 inet dhcp$/iface eth0 inet manual/
+  s/eth0\.accept_ra=2/eth0.accept_ra=0/
+  s/eth1\.disable_ipv6=1/eth1.accept_ra=0/
+  s|192\.168\.5\.2/24|192.168.5.1/24|
+  s|gateway 192\.168\.5\.1|address fd00:2000:1108:5::1/64|
+' /etc/network/interfaces
+sed -i 's/^192\.168\.5\.2 /192.168.5.1 /' /etc/hosts
+sed -i 's/^#off //;s/^filter-AAAA$/enable-ra/' /etc/dnsmasq.conf
+sed -i '
+  s/^define WAN_IF = .*/define WAN_IF = "ppp0"/
+  s/^define IPV4_OUT = .*/define IPV4_OUT = $WAN_IF/
+' /etc/nftables.nft
+```
+
+</details>
+
+## 🔄 内核升级
+
+运行 `upgrade-kernel`。提示 `Reboot to load` 后手动重启。连续升级保留正在运行的内核，重装同版本沿用原回退项。
+
+| 命令 | 用途 |
+| --- | --- |
+| `upgrade-kernel --force` | 重装同版本 |
+| `upgrade-kernel --allow-downgrade` | 允许降级 |
+| `R3S_REPO=owner/repo upgrade-kernel` | 临时切换仓库 |
+| `R3S_GITHUB_PROXY=https://mirror upgrade-kernel` | 为附件 URL 加前缀 |
+
+<details>
+<summary>从串口或读卡器回退</summary>
+
+使用 Debug UART2，TX/RX 交叉、GND 相连，不接 VCC。
+
+```sh
+picocom -b 1500000 /dev/ttyUSB0
+```
+
+在 U-Boot 菜单选择 `alpine-prev`。也可以把卡挂到电脑，确认 `/boot/extlinux/extlinux.conf` 中有 `alpine-prev`，再把 `default alpine` 改成 `default alpine-prev`。
+
+</details>
+
+## ⚙️ CAKE SQM
+
+编辑 [`/etc/conf.d/sqm-cake`](rootfs-overlay/etc/conf.d/sqm-cake)。下表为推荐值，单位 kbit/s。`0` 关闭对应方向。
+
+| 套餐（下行 / 上行） | `SQM_DOWNLINK_KBIT` | `SQM_UPLINK_KBIT` |
+| --- | ---: | ---: |
+| 500M / 50M | `450000` | `45000` |
+| 1000M / 50M | `900000` | `45000` |
+
+### 出口参数
+
+| 出口 | `SQM_DEV` | `SQM_OVERHEAD` | `SQM_MPU` |
+| --- | --- | --- | --- |
+| PPPoE（默认） | `ppp0` | 34 | 64 |
+| DHCP（无 VLAN 的以太网） | `eth0` | 38 | 84 |
+
+```sh
 rc-update add sqm-cake default
 rc-service sqm-cake restart
 /usr/local/sbin/sqm-cake status
 ```
 
-PPPoE 掉线重拨时，`/etc/ppp/ip-up.d/90-sqm-cake` 会自动把队列重新挂到新 `ppp0` 上。
+## 🌐 Mihomo 与 DNS
 
-## 6. 启用 Mihomo 与切换 DNS
-
-内核已经编进了 `TUN`、`NFT_REDIR`、`NFT_TPROXY` 和 `NFT_SOCKET`，TUN / REDIRECT / TPROXY 都能直接用。
-
-1. 查出本机 `smartdns` 和 `nezha` 的实际 UID，填进 `/etc/mihomo/config.yaml` 的 `tun.exclude-uid`。每次重刷镜像后都要重新查一次：
+编辑 `/etc/mihomo/config.yaml`。使用 TUN 时，把以下 UID 加到 [`tun.exclude-uid`](https://wiki.metacubex.one/config/inbound/tun/#exclude-uid)。
 
 ```sh
 id -u smartdns
 id -u nezha
 ```
 
-2. 检查配置并启动（服务脚本已配好 `ulimit -n 1048576`，改配置后可用 `rc-service mihomo reload` 发 `SIGHUP` 热重载）：
+双栈主路由将 `ipv6` 和 [`dns.ipv6`](https://wiki.metacubex.one/config/dns/#ipv6) 都设为 `true`。使用 Fake-IP 时，`dns.fake-ip-range6` 可设为 `2001:2::/48`。
 
-```bash
-mihomo -t -d /etc/mihomo
-rc-update add mihomo default
-rc-service mihomo start
+```sh
+mihomo -t -d /etc/mihomo &&
+    rc-update add mihomo default &&
+    rc-service mihomo start
 ```
 
-3. 将 `/etc/dnsmasq.conf` 的上游端口从 `6053` 改为 Mihomo 的 `1053`。
+确认 `dig +short @127.0.0.1 -p 1053 example.com` 返回地址，再将 dnsmasq 切到 Mihomo。
 
-```bash
-sed -i '/^server=/s/#6053$/#1053/' /etc/dnsmasq.conf &&
-    dnsmasq --test && rc-service dnsmasq restart
-dig @127.0.0.1 google.com A +short
+```sh
+sed -i '/^server=/s/#6053$/#1053/' /etc/dnsmasq.conf
+dnsmasq --test && rc-service dnsmasq restart
+dig +short @127.0.0.1 example.com
+dig +short @127.0.0.1 example.com AAAA
 ```
 
-## 7. 启用 Nezha Agent
+修改 Mihomo 配置后用 `rc-service mihomo reload` 重载。切回 SmartDNS 时将端口改回 `6053`，重启 dnsmasq。
 
-进程用 `nezha:nezha` 跑（只留 `cap_net_raw`）。把配置写到 `/etc/nezha-agent/config.yml`，改好属组和权限后启动：
+## 📡 Nezha Agent
 
-```bash
+将 [Agent 配置](https://nezha.wiki/guide/agent.html) 写入 `/etc/nezha-agent/config.yml`。OpenRC 以 `nezha` 用户运行，仅授予 `cap_net_raw`。
+
+```sh
 chown root:nezha /etc/nezha-agent/config.yml
 chmod 640 /etc/nezha-agent/config.yml
 rc-update add nezha-agent default
 rc-service nezha-agent start
 ```
 
-## 8. 防火墙重载与端口转发（DNAT）
+## 📦 维护与备份
 
-> [!WARNING]
-> Alpine 自带的 `rc-service nftables stop/restart` 会跑 `nft flush ruleset`，把 Mihomo 动态建的 `table inet mihomo` 一并清掉。Mihomo 运行时改了防火墙规则，用下面的 `nft -f` 重载即可（`/etc/nftables.nft` 开头只删建 `filter` 和 `nat` 两张表）。
-
-`/etc/nftables.nft` 末尾会自动加载 `/etc/nftables.d/*.nft`，做端口转发不用动主文件。比如把 WAN 口 TCP `8443` 转给内网 `192.168.5.50:443`，新建 `/etc/nftables.d/10-dnat.nft`：
-
-```nft
-table inet filter {
-    chain forward {
-        iifname $WAN_IF ip daddr 192.168.5.50 tcp dport 443 accept
-    }
-}
-
-table inet nat {
-    chain prerouting {
-        type nat hook prerouting priority dstnat; policy accept;
-        iifname $WAN_IF tcp dport 8443 dnat ip to 192.168.5.50:443
-    }
-}
-```
-
-检查语法并加载：
+升级软件包用 `apk upgrade -U`。在电脑上备份，旁路由将 SSH 地址换成 `192.168.5.2`。备份含宽带和服务凭据。
 
 ```bash
-nft -c -f /etc/nftables.nft && nft -f /etc/nftables.nft
+umask 077
+ssh root@192.168.5.1 'tar -C /etc -czf - \
+    hosts network/interfaces udhcpc/udhcpc.conf \
+    dnsmasq.conf dnsmasq.d nftables.nft nftables.d \
+    chrony/chrony.conf conf.d/sqm-cake smartdns mihomo nezha-agent ppp' \
+    > "r3s-$(date +%Y%m%d-%H%M%S).tar.gz"
 ```
 
-## 9. 日常状态与配置备份
+<details>
+<summary>查连接、租约与日志</summary>
 
-常用查看命令：
-
-```bash
-apk upgrade -U                    # 更新软件源并升级已装包
-conntrack -C                      # 当前活跃连接数
-conntrack -L                      # 连接跟踪明细
-ss -tin                           # 本机 TCP 连接与 BBR 速率 / RTT
-/usr/local/sbin/sqm-cake status   # CAKE 队列延迟、丢包和 ECN 统计
-cat /var/lib/misc/dnsmasq.leases  # 内网 DHCP 租约
-tail -f /var/log/messages         # 系统日志（满 512 KiB 轮转，保留 5 份旧日志）
+```sh
+conntrack -C
+conntrack -L
+ss -tin
+cat /var/lib/misc/dnsmasq.leases
+tail -f /var/log/messages
 ```
 
-在电脑上一条命令打包备份常用配置：
+</details>
 
-```bash
-ssh root@192.168.5.1 'tar -czf - \
-  /etc/network/interfaces \
-  /etc/dnsmasq.conf \
-  /etc/dnsmasq.d \
-  /etc/nftables.nft \
-  /etc/nftables.d \
-  /etc/chrony/chrony.conf \
-  /etc/conf.d/sqm-cake \
-  /etc/smartdns \
-  /etc/mihomo \
-  /etc/nezha-agent \
-  /etc/ppp 2>/dev/null' > "r3s-backup-$(date +%Y%m%d).tar.gz"
+<details>
+<summary>换大卡后再次扩容</summary>
+
+```sh
+rm -f /var/lib/grow-root.done
+/usr/local/sbin/grow-root
+df -h /
 ```
 
-## 10. 二次修改与排错
+</details>
 
-### 改镜像内容
+<details>
+<summary>交换 WAN 和 LAN</summary>
 
-- **加减预装 APK 包**：改 `scripts/install-rootfs.sh` 里的 `PACKAGES` 数组。
-- **塞自定义配置或脚本**：按目标路径放进 `rootfs-overlay/`，再在 `scripts/configure-rootfs.sh` 的 `set_mode` 里补上权限（`755` / `600` / `644`）。
-- **改内核编译项**：编辑 `kernel/r3s-router.fragment`（写成 `CONFIG_XXX=y` 的项在编译时都会自动检查有没有真进 `.config`）。
+同步调整 `/etc/network/interfaces`、`/etc/ppp/peers/wan`、`/etc/dnsmasq.conf` 和 `/etc/nftables.nft` 中的网口名。DHCP 上网时，把 `/etc/udhcpc/udhcpc.conf` 的 `NO_DNS` 改为新 WAN 口。CAKE 绑定物理口时也要调整 `SQM_DEV`。
 
-### 常见问题
-
-- **接 `1.5Mbps` 串口救砖 / 回退旧内核**
-  找个支持 `1500000` 波特率的 USB-TTL 接板上 3-pin Debug UART2（TX/RX 交叉接，GND 接 GND，**不要接 VCC**）：
-  ```bash
-  picocom -b 1500000 /dev/ttyUSB0
-  ```
-  如果更完新内核起不来，可以在开机 U-Boot `extlinux` 串口菜单里选 `alpine-prev` 进旧内核；没串口的话把卡拔下来挂到电脑上，把 `/boot/extlinux/extlinux.conf` 开头的 `default alpine` 改成 `default alpine-prev` 即可。
-
-- **克隆到更大的 SD 卡后容量没变**
-  删掉标记文件再手动跑一次扩容脚本：
-  ```bash
-  rm -f /var/lib/grow-root.done
-  /usr/local/sbin/grow-root
-  df -h /
-  ```
-
-- **想把两个物理网口的 WAN / LAN 对调**
-  把 `/etc/network/interfaces`、`/etc/dnsmasq.conf`、`/etc/nftables.nft`（以及有用的 `/etc/conf.d/sqm-cake`、`/etc/ppp/peers/wan`）里的 `eth0` 和 `eth1` 互换，重启生效。
-
-- **Actions 构建报错**
-  - `Resource not accessible by integration`：新仓库需要在 **Settings → Actions → General → Workflow permissions** 勾上 **Read and write permissions**。
-  - `Kconfig 未生效: 期望 CONFIG_XXX=y`：`kernel/r3s-router.fragment` 里加的选项缺前置 `depends on` 依赖，或者新内核改了符号名。
+</details>

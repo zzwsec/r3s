@@ -1,10 +1,10 @@
 #!/sbin/openrc-run
 
-description="Pin NanoPi R3S physical network interface names (GMAC=eth0, PCIe Realtek=eth1)"
+description="Bind eth0 to GMAC and eth1 to PCIe Realtek"
 
 depend() {
     after hwdrivers mdev
-    before nftables networking
+    before nftables
 }
 
 start() {

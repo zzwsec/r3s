@@ -1,6 +1,5 @@
 #!/usr/sbin/nft -f
-# Rebuild filter/nat tables atomically without flushing table inet mihomo.
-# When Mihomo is running, reload via `nft -f /etc/nftables.nft` instead of `rc-service nftables restart`.
+# Reload with `nft -f /etc/nftables.nft` to preserve Mihomo tables.
 table inet filter
 delete table inet filter
 table inet nat
@@ -8,6 +7,8 @@ delete table inet nat
 
 define LAN_IF = "eth1"
 define WAN_IF = "ppp0"
+# Use $LAN_IF for single-arm IPv4 forwarding.
+define IPV4_OUT = $WAN_IF
 define TUN_IF = { "genshin", "Meta", "mihomo", "tun*", "utun*" }
 
 table inet filter {
@@ -39,8 +40,9 @@ table inet filter {
             nd-neighbor-advert
         } limit rate 10/second accept
 
-        # DHCPv6 replies over PPPoE
-        iifname $WAN_IF udp sport 547 udp dport 546 accept
+        # DHCP replies on the uplink
+        iifname $WAN_IF meta nfproto ipv4 udp sport 67 udp dport 68 accept
+        iifname $WAN_IF meta nfproto ipv6 udp sport 547 udp dport 546 accept
     }
 
     chain forward {
@@ -48,12 +50,13 @@ table inet filter {
 
         ct state invalid drop
 
-        # TCP MSS clamping in both PPPoE directions
+        # Clamp TCP MSS to the uplink MTU
         iifname $WAN_IF tcp flags syn tcp option maxseg size set rt mtu
         oifname $WAN_IF tcp flags syn tcp option maxseg size set rt mtu
 
         ct state established,related accept
-        iifname $LAN_IF oifname $WAN_IF accept
+        iifname $LAN_IF oifname $IPV4_OUT meta nfproto ipv4 accept
+        iifname $LAN_IF oifname $WAN_IF meta nfproto ipv6 accept
         iifname $LAN_IF oifname $TUN_IF accept
         iifname $TUN_IF accept
     }
@@ -66,8 +69,8 @@ table inet filter {
 table inet nat {
     chain postrouting {
         type nat hook postrouting priority srcnat; policy accept;
-        meta nfproto ipv4 oifname $WAN_IF masquerade
-        ip6 saddr fd00::/8 oifname $WAN_IF masquerade
+        meta nfproto ipv4 oifname $IPV4_OUT masquerade
+        ip6 saddr fd00:2000:1108:5::/64 oifname $WAN_IF masquerade
     }
 }
 

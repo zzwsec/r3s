@@ -1,7 +1,7 @@
 #!/sbin/openrc-run
 
 name="sqm-cake"
-description="CAKE Smart Queue Management (SQM) traffic shaper for WAN"
+description="CAKE traffic shaping"
 
 extra_started_commands="reload"
 

@@ -1,22 +1,13 @@
 #!/bin/sh
-# Download and verify the latest R3S kernel package from GitHub Releases
-# Install to versioned paths and keep the running kernel as an extlinux fallback
-#
-# Runs on Alpine with BusyBox ash
-#
-#   GitHub Releases REST API: https://docs.github.com/en/rest/releases/releases
-#
-# shellcheck disable=SC3043
-set -eu
+# https://docs.github.com/zh/rest/releases/releases
+# shellcheck shell=busybox
+set -euo pipefail
 export LC_ALL=C
 
-# Set by configure-rootfs.sh at build time
 DEFAULT_REPO="__GITHUB_REPO__"
 
 readonly REPO="${R3S_REPO:-$DEFAULT_REPO}"
 readonly GITHUB_PROXY="${R3S_GITHUB_PROXY:-}"
-readonly STATE_DIR="/var/lib/r3s-kernel"
-readonly STATE_FILE="${STATE_DIR}/installed_version"
 readonly EXTLINUX_CONF="/boot/extlinux/extlinux.conf"
 readonly DEFAULT_PARTUUID="52335300-0000-4000-8000-000000000001"
 readonly LOCAL_VER="-r3s"
@@ -25,8 +16,6 @@ readonly BOOTARGS_EXTRA="rootfstype=ext4 rootwait rw console=ttyS2,1500000n8 net
 
 FORCE=0
 ALLOW_DOWNGRADE=0
-TMP_DIR=""
-PREV_VER=""
 
 die() { echo "[ERROR] $*" >&2; exit 1; }
 log() { echo "==> [Kernel] $*"; }
@@ -41,34 +30,22 @@ Options:
 
 Environment:
   R3S_REPO            Override the default GitHub repository (owner/repo)
-  R3S_GITHUB_PROXY    Optional download mirror prefix (e.g. https://gh-proxy.org)
+  R3S_GITHUB_PROXY    Mirror prefix for GitHub release assets
 EOF
 }
 
-curl_safe() {
-    curl -sS --retry 3 --retry-connrefused --connect-timeout 10 --speed-limit 1024 --speed-time 30 "$@"
-}
-
-# Prefix download URLs with R3S_GITHUB_PROXY when set
-proxy_url() {
+download() {
     local url="$1" proxy="$GITHUB_PROXY"
-    if [ -z "$proxy" ]; then
-        printf '%s\n' "$url"
-        return
+    if [ -n "$proxy" ]; then
+        case "$proxy" in
+            http://*|https://*) ;;
+            *) proxy="https://$proxy" ;;
+        esac
+        url="${proxy%/}/$url"
     fi
-    case "$proxy" in
-        http://*|https://*) ;;
-        *) proxy="https://${proxy}" ;;
-    esac
-    printf '%s/%s\n' "${proxy%/}" "$url"
+    curl -fsSL --connect-timeout 10 -Y 1024 --retry 3 -o "$2" "$url"
 }
 
-# Require X.Y.Z; CI normalizes two-part upstream releases (e.g. 7.3 -> 7.3.0) to match uname -r
-is_version() {
-    printf '%s\n' "$1" | grep -Eqx '[0-9]+(\.[0-9]+){2}'
-}
-
-# Return 0 if $1 > $2 using version sort (supported by Alpine BusyBox sort)
 ver_gt() {
     [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | tail -n 1)" = "$1" ]
 }
@@ -84,128 +61,60 @@ parse_args() {
     done
 }
 
-check_env() {
-    [ "$(id -u)" -eq 0 ] || die "Run this command as root"
-    if [ -z "$REPO" ] || [ "$REPO" = "__GITHUB_REPO__" ]; then
-        die "Set R3S_REPO to owner/repo"
-    fi
-    for cmd in curl jq awk sha256sum tar xz depmod sort; do
-        command -v "$cmd" > /dev/null 2>&1 || die "Required command $cmd is missing"
-    done
-}
-
-# List uploaded assets from published stable releases as TSV (tag, name, url)
-list_uploaded_assets() {
-    jq -r '
-        .[] | select(.draft == false and .prerelease == false)
-        | .tag_name as $tag
-        | .assets[] | select(.state == "uploaded")
-        | [$tag, .name, .browser_download_url] | @tsv
-    ' "$1"
-}
-
-parse_pkg_version() {
-    local ver
-    case "$1" in
-        nanopi-r3s-linux-*.tar.xz)
-            ver="${1#nanopi-r3s-linux-}"
-            ver="${ver%.tar.xz}"
-            is_version "$ver" && printf '%s\n' "$ver"
-            ;;
-        *) return 1 ;;
-    esac
-}
-
-find_asset_url() {
-    awk -F '\t' -v tag="$2" -v name="$3" \
-        '$1 == tag && $2 == name { print $3; exit }' "$1"
-}
-
-# Select the highest kernel version that has a matching .sha256 asset in the same release
+# Pair assets within each release. Keep the newest release on version ties.
 find_latest_release() {
-    local releases="$TMP_DIR/releases.json" assets="$TMP_DIR/assets.tsv"
-    local tab tag name pkg_url sha_url ver
+    curl -fsSL --connect-timeout 10 -m 30 \
+        "https://api.github.com/repos/${REPO}/releases?per_page=100" |
+        jq -r '
+            .[] | select(.draft == false and .prerelease == false)
+            | [.assets[] | select(.state == "uploaded")] as $files
+            | $files[] as $pkg
+            | select($pkg.name | test("^nanopi-r3s-linux-[0-9]+(\\.[0-9]+){2}\\.tar\\.xz$"))
+            | $files[] | select(.name == $pkg.name + ".sha256")
+            | [$pkg.name, $pkg.browser_download_url, .browser_download_url] | @tsv
+        ' | sort -s -k1,1Vr > "$TMP_DIR/packages"
 
-    curl_safe -fL "https://api.github.com/repos/${REPO}/releases?per_page=100" -o "$releases" \
-        || die "Failed to fetch GitHub releases"
-    list_uploaded_assets "$releases" > "$assets" \
-        || die "Failed to read GitHub release data"
-
-    NEW_VER=""
-    tab="$(printf '\t')"
-    while IFS="$tab" read -r tag name pkg_url; do
-        ver="$(parse_pkg_version "$name")" || continue
-        sha_url="$(find_asset_url "$assets" "$tag" "${name}.sha256")"
-        [ -n "$sha_url" ] || continue
-
-        if [ -z "$NEW_VER" ] || ver_gt "$ver" "$NEW_VER"; then
-            NEW_VER="$ver"
-            PKG_NAME="$name"
-            PKG_URL="$pkg_url"
-            SHA_URL="$sha_url"
-        fi
-    done < "$assets"
-
-    [ -n "$NEW_VER" ] || die "No release contains a kernel package and its matching .sha256 file"
+    read -r PKG_NAME PKG_URL SHA_URL < "$TMP_DIR/packages" \
+        || die "No published kernel package with a matching checksum"
+    NEW_VER="${PKG_NAME#nanopi-r3s-linux-}"
+    NEW_VER="${NEW_VER%.tar.xz}"
 }
 
-# Prefer the state file over uname -r when a previous upgrade is pending reboot
-detect_local_versions() {
-    local saved=""
-    RUNNING_KVER="$(uname -r)"
-    RUNNING_VER="${RUNNING_KVER%"$LOCAL_VER"}"
-    INSTALLED_VER="$RUNNING_VER"
-
-    [ -r "$STATE_FILE" ] && saved="$(tr -d '[:space:]' < "$STATE_FILE")"
-    if [ -n "$saved" ] && is_version "$saved"; then
-        INSTALLED_VER="$saved"
-    fi
+# The primary entry also records an upgrade pending reboot.
+boot_version() {
+    [ -r "$EXTLINUX_CONF" ] || return 0
+    awk -v label="$1" '
+        $1 == "label" { entry = ($2 == label) }
+        entry && $1 == "kernel" && $2 ~ /^\/boot\/Image-[0-9]+\.[0-9]+\.[0-9]+$/ {
+            sub(/^\/boot\/Image-/, "", $2); print $2; exit
+        }
+    ' "$EXTLINUX_CONF"
 }
 
-# Return 1 to skip a reinstall and abort on a disallowed downgrade
-need_upgrade() {
-    if [ "$NEW_VER" = "$INSTALLED_VER" ]; then
-        [ "$FORCE" -eq 1 ]
-    elif [ "$ALLOW_DOWNGRADE" -ne 1 ] && ver_gt "$INSTALLED_VER" "$NEW_VER"; then
-        die "Downgrade from ${INSTALLED_VER} to ${NEW_VER} requires --allow-downgrade"
-    fi
-}
-
-fetch_package() {
-    local sha="${PKG_NAME}.sha256"
-    log "Downloading ${PKG_NAME}"
-    curl_safe -fL "$(proxy_url "$PKG_URL")" -o "$TMP_DIR/$PKG_NAME" \
-        || die "Failed to download the kernel package"
-    curl_safe -fL "$(proxy_url "$SHA_URL")" -o "$TMP_DIR/$sha" \
-        || die "Failed to download the checksum file"
-    (cd "$TMP_DIR" && sha256sum -c "$sha") || die "Kernel package checksum verification failed"
-
-    mkdir -p "$TMP_DIR/extract"
-    tar -xJf "$TMP_DIR/$PKG_NAME" -C "$TMP_DIR/extract"
-}
-
-# Stage files into versioned paths so currently booted files remain intact
 install_kernel() {
-    local src="$TMP_DIR/extract" image="/boot/Image-${NEW_VER}" dtbs="/boot/dtbs-${NEW_VER}"
-    log "Installing kernel ${NEW_VER}${LOCAL_VER}, device trees, and modules"
+    local src="$TMP_DIR/extract" package="$TMP_DIR/$PKG_NAME" hash
+    local image="/boot/Image-$NEW_VER" dtb="/boot/dtbs-$NEW_VER/$DTB"
+    local kver="${NEW_VER}${LOCAL_VER}"
 
-    # Stage to .tmp before renaming to avoid leaving a partial kernel image on failure
-    cp -f "$src/boot/Image" "${image}.tmp"
-    mv -f "${image}.tmp" "$image"
+    log "Downloading $PKG_NAME"
+    download "$PKG_URL" "$package"
+    download "$SHA_URL" "$package.sha256"
+    read -r hash _ < "$package.sha256"
+    printf '%s  %s\n' "$hash" "$package" | sha256sum -c -
 
-    rm -rf "${dtbs}.tmp"
-    mkdir -p "${dtbs}.tmp"
-    cp -af "$src/boot/dtbs/." "${dtbs}.tmp/"
-    rm -rf "$dtbs"
-    mv -f "${dtbs}.tmp" "$dtbs"
+    mkdir "$src"
+    tar -xJf "$package" --no-same-owner -C "$src"
+    [ -s "$src/boot/Image" ] && [ -s "$src/boot/dtbs/$DTB" ] && [ -f "$src/lib/modules/$kver/modules.order" ] \
+        || die "Incomplete kernel package for $kver"
 
-    if [ -d "$src/lib/modules" ]; then
-        mkdir -p /lib/modules
-        cp -af "$src/lib/modules/." /lib/modules/
-    fi
-    if [ -d "/lib/modules/${NEW_VER}${LOCAL_VER}" ]; then
-        depmod -a "${NEW_VER}${LOCAL_VER}"
-    fi
+    log "Installing $kver"
+    mkdir -p "${dtb%/*}" /lib/modules
+    cp -a "$src/lib/modules/$kver" /lib/modules/
+    depmod -a "$kver"
+    cp "$src/boot/Image" "$image.tmp"
+    cp "$src/boot/dtbs/$DTB" "$dtb.tmp"
+    mv -f "$dtb.tmp" "$dtb"
+    mv -f "$image.tmp" "$image"
 }
 
 extlinux_entry() {
@@ -218,11 +127,9 @@ label $1
 EOF
 }
 
-# Atomically update extlinux.conf with the new default and optional fallback
 switch_boot() {
     local partuuid="" tmp="${EXTLINUX_CONF}.tmp"
 
-    # Reuse the existing PARTUUID when available
     if [ -r "$EXTLINUX_CONF" ]; then
         partuuid="$(sed -nE 's/.*root=PARTUUID=([^[:space:]]+).*/\1/p' "$EXTLINUX_CONF" | head -n 1)"
     fi
@@ -230,13 +137,7 @@ switch_boot() {
 
     PREV_VER="$RUNNING_VER"
     if [ "$RUNNING_VER" = "$NEW_VER" ]; then
-        PREV_VER=""
-        if [ -r "$EXTLINUX_CONF" ]; then
-            PREV_VER="$(awk '$1 == "label" { prev = ($2 == "alpine-prev") }
-                prev && $1 == "kernel" && $2 ~ /^\/boot\/Image-[0-9]+\.[0-9]+\.[0-9]+$/ {
-                    sub(/^\/boot\/Image-/, "", $2); print $2; exit
-                }' "$EXTLINUX_CONF")"
-        fi
+        PREV_VER="$(boot_version alpine-prev)"
     fi
     if [ "$PREV_VER" = "$NEW_VER" ] || [ ! -s "/boot/Image-$PREV_VER" ] || [ ! -s "/boot/dtbs-$PREV_VER/$DTB" ]; then
         PREV_VER=""
@@ -249,72 +150,54 @@ switch_boot() {
         [ -z "$PREV_VER" ] || extlinux_entry alpine-prev "$PREV_VER" "$partuuid"
     } > "$tmp"
 
-    [ -s "$tmp" ] || die "Failed to generate extlinux.conf"
-    # Flush data before rename to reduce power-loss corruption risk
+    # Flush the kernel and DTB before selecting them at boot.
     sync
     mv -f "$tmp" "$EXTLINUX_CONF"
-}
-
-# Remove paths with the given prefix except for the listed suffixes
-prune() {
-    local prefix="$1" path name keep
-    shift
-    for path in "$prefix"*; do
-        [ -e "$path" ] || [ -L "$path" ] || continue
-        name="${path#"$prefix"}"
-        for keep in "$@"; do
-            [ "$name" = "$keep" ] && continue 2
-        done
-        rm -rf -- "$path"
-    done
-}
-
-# Run only after switch_boot succeeds; keep both the running and newly installed versions
-cleanup_old() {
-    log "Removing old kernel files"
-    prune /boot/Image- "$RUNNING_VER" "$NEW_VER" "$PREV_VER"
-    prune /boot/dtbs- "$RUNNING_VER" "$NEW_VER" "$PREV_VER"
-    prune /lib/modules/ "$RUNNING_KVER" "${NEW_VER}${LOCAL_VER}" "${PREV_VER}${LOCAL_VER}"
-}
-
-# Record installed version atomically so repeated runs before reboot do not re-download
-save_state() {
-    local tmp="${STATE_FILE}.tmp"
-    mkdir -p "$STATE_DIR"
-    printf '%s\n' "$NEW_VER" > "$tmp"
     sync
-    mv -f "$tmp" "$STATE_FILE"
+}
+
+cleanup_old() {
+    local dir ver
+    for dir in /lib/modules/*"$LOCAL_VER"; do
+        [ -d "$dir" ] || continue
+        ver="${dir##*/}"
+        ver="${ver%"$LOCAL_VER"}"
+        case "$ver" in
+            "$RUNNING_VER"|"$NEW_VER"|"$PREV_VER") continue ;;
+        esac
+        printf '%s\n' "$ver" | grep -Eqx '[0-9]+(\.[0-9]+){2}' || continue
+        rm -rf -- "$dir" "/boot/Image-$ver" "/boot/dtbs-$ver"
+    done
 }
 
 main() {
     parse_args "$@"
-    check_env
+    [ "$(id -u)" -eq 0 ] || die "Run as root"
+    [ -n "$REPO" ] && [ "$REPO" != "__GITHUB_REPO__" ] || die "Set R3S_REPO to owner/repo"
 
     TMP_DIR="$(mktemp -d /tmp/r3s-kernel-upgrade.XXXXXX)"
-    # Convert INT/TERM into a clean exit so the EXIT trap always removes TMP_DIR
     trap 'rm -rf "$TMP_DIR"' EXIT
     trap 'exit 130' INT TERM
 
     find_latest_release
-    detect_local_versions
-    log "Running ${RUNNING_KVER} | Installed ${INSTALLED_VER}${LOCAL_VER} | Available ${NEW_VER}${LOCAL_VER}"
+    RUNNING_VER="$(uname -r)"
+    RUNNING_VER="${RUNNING_VER%"$LOCAL_VER"}"
+    INSTALLED_VER="$(boot_version alpine)"
+    INSTALLED_VER="${INSTALLED_VER:-$RUNNING_VER}"
+    log "Running $RUNNING_VER | Installed $INSTALLED_VER | Available $NEW_VER"
 
-    if ! need_upgrade; then
+    if [ "$NEW_VER" = "$INSTALLED_VER" ] && [ "$FORCE" -eq 0 ]; then
         log "The latest kernel is already installed"
         exit 0
     fi
+    if [ "$ALLOW_DOWNGRADE" -eq 0 ] && ver_gt "$INSTALLED_VER" "$NEW_VER"; then
+        die "Downgrade from $INSTALLED_VER to $NEW_VER requires --allow-downgrade"
+    fi
 
-    fetch_package
     install_kernel
     switch_boot
     cleanup_old
-    save_state
-
-    if [ -n "$PREV_VER" ]; then
-        log "Reboot to load kernel ${NEW_VER}${LOCAL_VER}. Fallback kernel ${PREV_VER}${LOCAL_VER} retained"
-    else
-        log "Reboot to load kernel ${NEW_VER}${LOCAL_VER}. No fallback kernel available"
-    fi
+    log "Reboot to load ${NEW_VER}${LOCAL_VER}${PREV_VER:+ (fallback: $PREV_VER)}"
 }
 
 main "$@"

@@ -20,12 +20,3 @@ alias ll='ls -lAh --color=auto --time-style=long-iso'
 alias ls='ls -A --color=auto'
 alias l='ls -A --color=auto'
 alias la='ls -A --color=auto'
-
-# Load Bash completion
-if ! shopt -oq posix; then
-    if [ -f /usr/share/bash-completion/bash_completion ]; then
-        . /usr/share/bash-completion/bash_completion
-    elif [ -f /etc/profile.d/bash_completion.sh ]; then
-        . /etc/profile.d/bash_completion.sh
-    fi
-fi

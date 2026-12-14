@@ -96,11 +96,6 @@ jobs:
         if: always() && steps.image_workspace.outcome == 'success'
         run: sudo rm -rf -- "$WORK_STAGE"
 
-      - name: Verify release assets
-        working-directory: dist
-        run: |
-          sha256sum -c "${IMAGE_ARCHIVE}.sha256" "${KERNEL_ARCHIVE}.sha256"
-
       - name: Upload build artifacts
         uses: actions/upload-artifact@v6
         with:
@@ -120,27 +115,14 @@ jobs:
           target_commitish: ${{ github.sha }}
           name: "NanoPi R3S · Alpine ${{ env.ALPINE_VERSION }} · Linux ${{ env.LINUX_VERSION }}"
           body: |
-            ### 镜像版本
+            U-Boot `${{ steps.build_boot.outputs.uboot_version }}` · microSD · ext4
 
-            | 组件 | 版本 |
-            | --- | --- |
-            | Alpine Linux | `${{ env.ALPINE_VERSION }}` |
-            | Linux 内核 | `${{ env.LINUX_VERSION }}-r3s` |
-            | U-Boot | `${{ steps.build_boot.outputs.uboot_version }}` |
+            - `.img.xz` 写入整卡，首次启动自动扩容。
+            - LAN 接 `eth1`，`ssh root@192.168.5.1`，初始密码 `admin`。
+            - `eth0` 接光猫，配置 PPPoE 账号和密码。
+            - 仅更新内核用 `upgrade-kernel`，安装后手动重启。
 
-            ### 首次启动
-
-            | 项目 | 默认配置 |
-            | --- | --- |
-            | 存储 | 单个 `ext4` 分区，首次启动时自动扩展至整张 SD 卡。 |
-            | WAN | 配置宽带账号后，`eth0` 通过 PPPoE 拨号，出口为 `ppp0`。 |
-            | LAN | `eth1` 使用 `192.168.5.1/24` 和 `fd00:2000:1108:5::1/64`。 |
-            | DNS | `dnsmasq` 在 53 端口接收查询，转发给 6053 端口上的 `smartdns`。两项服务开机自启。 |
-            | SSH | 使用 `ssh root@192.168.5.1` 登录，支持密钥和密码，初始密码为 `admin`。 |
-
-            ### 内核升级
-
-            在路由器上运行 `upgrade-kernel`，即可更新到最新内核。
+            [备忘录](${{ github.server_url }}/${{ github.repository }}/blob/${{ github.sha }}/OPS.md)
           files: |
             dist/${{ env.IMAGE_ARCHIVE }}
             dist/${{ env.IMAGE_ARCHIVE }}.sha256

@@ -3,6 +3,7 @@ iface lo inet loopback
 
 auto eth1
 iface eth1 inet static
+    pre-up sysctl -qw net.ipv6.conf.eth1.accept_ra=0 net.ipv6.conf.eth1.autoconf=0
     address 192.168.5.1/24
     address fd00:2000:1108:5::1/64
 

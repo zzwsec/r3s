@@ -1,7 +1,7 @@
 #!/sbin/openrc-run
 
 name="mihomo"
-description="mihomo Daemon, Another Clash Kernel."
+description="Mihomo proxy"
 
 command="/usr/bin/mihomo"
 command_args="-d /etc/mihomo"

@@ -1,0 +1,3 @@
+#!/bin/sh
+# Apply before IPv6CP on every new PPP link, including redials.
+exec sysctl -qw "net.ipv6.conf.$1.accept_ra=2"

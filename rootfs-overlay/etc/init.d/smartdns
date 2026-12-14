@@ -7,7 +7,6 @@ command="/usr/sbin/smartdns"
 command_args="-f -p - -c /etc/smartdns/smartdns.conf"
 command_user="smartdns:smartdns"
 capabilities="^cap_net_raw"
-# capabilities="^cap_net_raw,^cap_net_bind_service"
 pidfile="/run/${RC_SVCNAME}.pid"
 
 supervisor="supervise-daemon"

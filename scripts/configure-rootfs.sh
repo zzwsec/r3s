@@ -1,8 +1,4 @@
 #!/usr/bin/env bash
-# 配置 Alpine 根文件系统：合入内核与 overlay，生成引导、fstab、主机信息、root 密码与 OpenRC 服务链接
-#
-# 必需环境变量: BASE_DIR BUILD_DIR ROOTFS_DIR ROOT_PARTUUID LINUX_VERSION
-# 可选环境变量: HOSTNAME TIMEZONE ROOT_PASSWORD GITHUB_REPO
 set -euo pipefail
 
 : "${BASE_DIR:?BASE_DIR 未设置}" \
@@ -13,7 +9,7 @@ set -euo pipefail
 
 readonly R="$ROOTFS_DIR"
 readonly KERNEL_STAGE="$BUILD_DIR/artifacts/kernel-stage"
-# Bash 未收到外部导出的 HOSTNAME 时会自动填充宿主机名（未导出），用 printenv 区分真实传参
+# Ignore the host name Bash sets when HOSTNAME is not exported.
 HOST_NAME="$(printenv HOSTNAME || true)"
 readonly HOST_NAME="${HOST_NAME:-nanopi-r3s}"
 readonly TIMEZONE="${TIMEZONE:-Asia/Singapore}"
@@ -28,15 +24,12 @@ log() { echo "==> [Rootfs] $*"; }
 
 copy() { cp -a --no-preserve=ownership "$@"; }
 
-# 用法: set_mode <mode> <rootfs 内相对路径>...
 set_mode() {
     local mode="$1"
     shift
     chmod "$mode" "${@/#/$R/}"
 }
 
-# 用法: set_kv <file> <key> <value>
-# 存在 KEY= 行则替换，否则追加
 set_kv() {
     local file="$1" key="$2" value="$3"
     if grep -q "^${key}=" "$file"; then
@@ -46,7 +39,6 @@ set_kv() {
     fi
 }
 
-# 1. 合入带版本号的内核、设备树与内核模块（便于 upgrade-kernel 原子切换与双版本回退）
 install_kernel() {
     log "合入 Linux ${LINUX_VERSION} 内核、设备树与模块"
     [[ -f "$KERNEL_STAGE/boot/Image" ]] || die "缺少内核镜像: $KERNEL_STAGE/boot/Image"
@@ -59,7 +51,6 @@ install_kernel() {
     fi
 }
 
-# 2. 覆盖静态根文件系统配置，修正权限并填充模板占位符
 apply_overlay() {
     log "覆盖 rootfs-overlay"
     copy "$BASE_DIR/rootfs-overlay/." "$R/"
@@ -68,7 +59,7 @@ apply_overlay() {
     set_mode 755 \
         usr/local/sbin/{grow-root,pin-netnames,sqm-cake,upgrade-kernel} \
         etc/init.d/{grow-root,pin-netnames,sqm-cake,smartdns,mihomo,nezha-agent} \
-        etc/ppp/ip-{up,down}.d/90-sqm-cake
+        etc/ppp/wan-pre-up etc/ppp/ip-{up,down}.d/90-sqm-cake
 
     set_mode 600 \
         etc/nftables.nft \
@@ -78,20 +69,18 @@ apply_overlay() {
     set_mode 644 \
         etc/{dnsmasq.conf,motd,resolv.conf} \
         etc/chrony/chrony.conf \
-        etc/conf.d/{sqm-cake,syslog} \
+        etc/conf.d/{networking,sqm-cake,syslog} \
         etc/network/interfaces \
         etc/smartdns/smartdns.conf \
         etc/ssh/sshd_config.d/99-router.conf \
         etc/sysctl.d/99-router.conf \
         {etc/skel,root}/{.bashrc,.bash_profile,.vimrc}
 
-    # 仅替换 DEFAULT_REPO= 这一行，避免误改占位符校验逻辑
     if [[ -n "$GITHUB_REPO" ]]; then
         sed -i "s|^DEFAULT_REPO=.*|DEFAULT_REPO=\"${GITHUB_REPO}\"|" "$R/usr/local/sbin/upgrade-kernel"
     fi
 }
 
-# 3. 将 root 与新建用户的默认登录 Shell 设为 /bin/bash
 set_default_shell() {
     log "默认 Shell 设为 /bin/bash"
     if [[ ! -f "$R/etc/shells" ]] || ! grep -Fqx /bin/bash "$R/etc/shells"; then
@@ -116,7 +105,6 @@ EOF
     fi
 }
 
-# 4. 配置 extlinux 引导与 /etc/fstab（固定 PARTUUID 挂载单分区 ext4）
 write_boot_config() {
     log "生成 extlinux.conf 与 fstab (PARTUUID=${ROOT_PARTUUID})"
     mkdir -p "$R/boot/extlinux"
@@ -137,7 +125,6 @@ tmpfs                      /tmp      tmpfs  nosuid,nodev,mode=1777,size=25%     
 EOF
 }
 
-# 5. 主机名、hosts、时区与串口终端
 configure_system() {
     log "主机名 ${HOST_NAME}，时区 ${TIMEZONE}"
     printf '%s\n' "$HOST_NAME" > "$R/etc/hostname"
@@ -146,6 +133,9 @@ configure_system() {
 ::1         localhost localhost.localdomain
 ${LAN_IP} ${HOST_NAME}
 EOF
+
+    # Keep the local resolver across WAN DHCP renewals.
+    set_kv "$R/etc/udhcpc/udhcpc.conf" NO_DNS eth0
 
     local zone="$R/usr/share/zoneinfo/${TIMEZONE}"
     if [[ -f "$zone" ]]; then
@@ -165,8 +155,6 @@ EOF
     fi
 }
 
-# 6. 写入 root 密码哈希（默认 admin，允许密钥与密码登录）
-# 先落到变量再写回，避免边读边写同一文件
 set_root_password() {
     log "设置 root 密码"
     local hash shadow
@@ -180,8 +168,6 @@ set_root_password() {
     printf '%s\n' "$shadow" > "$R/etc/shadow"
 }
 
-# 用法: enable_runlevel <runlevel> <service>...
-# 仅链接 rootfs 中实际存在的服务
 enable_runlevel() {
     local runlevel="$1" svc
     shift
@@ -193,8 +179,6 @@ enable_runlevel() {
     done
 }
 
-# 7. 配置 OpenRC 启动服务
-# smartdns 与 dnsmasq 默认自启；mihomo、nezha-agent、sqm-cake 留待刷机后按需启用
 enable_services() {
     log "配置 OpenRC 服务"
     enable_runlevel sysinit  devfs dmesg mdev hwdrivers
@@ -203,7 +187,6 @@ enable_services() {
     enable_runlevel default  chronyd smartdns dnsmasq sshd
     enable_runlevel shutdown mount-ro killprocs savecache
 }
-
 
 main() {
     [[ -d "$R" ]] || die "ROOTFS_DIR 不存在: $R"
