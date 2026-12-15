@@ -80,7 +80,7 @@ dig +short @127.0.0.1 mirrors.cernet.edu.cn
 
 ### 切换模式
 
-以下命令适用于默认网段 `192.168.5.0/24`。启用 CAKE 时同步调整[出口参数](#出口参数)。改完执行 `reboot`，用表中的 `eth1` 地址登录。
+以下命令适用于默认网段 `192.168.5.0/24`。若已启用 [CAKE](#出口参数) 或 [Mihomo TUN](#mihomo-tun)，同步调整对应参数。改完执行 `reboot`，用表中的 `eth1` 地址登录。
 
 <details>
 <summary>PPPoE 主路由 → DHCP 主路由</summary>
@@ -120,7 +120,7 @@ sed -i 's/^define IPV4_OUT = .*/define IPV4_OUT = $LAN_IF/' \
     /etc/nftables.nft
 ```
 
-若已启用 CAKE，重启前执行 `rc-update del sqm-cake default`。使用 Mihomo 时，将 `ipv6` 和 `dns.ipv6` 都设为 `false`。
+若已启用 CAKE，重启前执行 `rc-update del sqm-cake default`。
 
 R3S 仅转发 IPv4，关闭 DHCP 服务和 RA，dnsmasq 过滤 AAAA。需要走旁路由的设备把 IPv4 网关和 DNS 都设为 `192.168.5.2`，其余设备保持自动获取。
 
@@ -198,14 +198,42 @@ rc-service sqm-cake restart
 
 ## 🌐 Mihomo 与 DNS
 
-编辑 `/etc/mihomo/config.yaml`。使用 TUN 时，把以下 UID 加到 [`tun.exclude-uid`](https://wiki.metacubex.one/config/inbound/tun/#exclude-uid)。
+默认由 [dnsmasq](rootfs-overlay/etc/dnsmasq.conf) 处理本地记录，其余查询转给 [SmartDNS](rootfs-overlay/etc/smartdns/smartdns.conf)（`127.0.0.1:6053`）。
 
-```sh
-id -u smartdns
-id -u nezha
+<details>
+<summary>固定租约与内网域名</summary>
+
+主路由在 `/etc/dnsmasq.d/lan.conf` 添加本地记录。旁路由的固定租约在硬路由上设置。
+
+```ini
+dhcp-host=02:00:00:00:00:09,192.168.5.9,nas,infinite
+address=/nas.example.com/192.168.5.9
+local=/nas.example.com/
 ```
 
-双栈主路由将 `ipv6` 和 [`dns.ipv6`](https://wiki.metacubex.one/config/dns/#ipv6) 都设为 `true`。使用 Fake-IP 时，`dns.fake-ip-range6` 可设为 `2001:2::/48`。
+修改后执行 `dnsmasq --test && rc-service dnsmasq restart`。在 LAN 客户端查询，以下两条都应返回 `192.168.5.9`。
+
+```sh
+dig +short @192.168.5.1 nas.example.com A
+dig +short +tcp @fd00:2000:1108:5::1 nas.example.com A
+```
+
+`address` 也匹配子域名，`local` 阻止 AAAA 等查询转发到上游。
+
+</details>
+
+### Mihomo TUN
+
+在 `/etc/mihomo/config.yaml` 中将 `dns.listen` 设为 `127.0.0.1:1053`。启用 DNS 劫持时，把 R3S 的 LAN 地址加入 [`tun.route-exclude-address`](https://wiki.metacubex.one/config/inbound/tun/#route-exclude-address)，让发往该地址的查询先到 dnsmasq。
+
+| 模式 | 排除地址 | `ipv6` 和 `dns.ipv6` |
+| --- | --- | --- |
+| PPPoE / DHCP 主路由 | `192.168.5.1/32`、`fd00:2000:1108:5::1/128` | `true` |
+| 单口旁路由 | `192.168.5.2/32` | `false` |
+
+切换模式时保留其他排除项。若 `bind-address` 或 `external-controller` 绑定了 LAN 地址，一并更新。
+
+将 `id -u smartdns` 和 `id -u nezha` 的结果加入 [`tun.exclude-uid`](https://wiki.metacubex.one/config/inbound/tun/#exclude-uid)。双栈 Fake-IP 的 `dns.fake-ip-range6` 可设为 `2001:2::/48`。
 
 ```sh
 mihomo -t -d /etc/mihomo &&
