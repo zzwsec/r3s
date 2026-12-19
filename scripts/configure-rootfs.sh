@@ -182,7 +182,7 @@ enable_runlevel() {
 enable_services() {
     log "配置 OpenRC 服务"
     enable_runlevel sysinit  devfs dmesg mdev hwdrivers
-    enable_runlevel boot     modules sysctl hostname bootmisc seedrng syslog \
+    enable_runlevel boot     modules cgroups sysctl hostname bootmisc seedrng syslog \
                              grow-root pin-netnames nftables networking
     enable_runlevel default  chronyd smartdns dnsmasq sshd
     enable_runlevel shutdown mount-ro killprocs savecache
