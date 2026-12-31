@@ -12,7 +12,7 @@ readonly EXTLINUX_CONF="/boot/extlinux/extlinux.conf"
 readonly DEFAULT_PARTUUID="52335300-0000-4000-8000-000000000001"
 readonly LOCAL_VER="-r3s"
 readonly DTB="rockchip/rk3566-nanopi-r3s.dtb"
-readonly BOOTARGS_EXTRA="rootfstype=ext4 rootwait rw console=ttyS2,1500000n8 net.ifnames=0"
+readonly BOOTARGS_EXTRA="rootfstype=ext4 rootwait rw console=ttyS2,1500000n8 net.ifnames=0 dummy.numdummies=0 ifb.numifbs=0"
 
 FORCE=0
 ALLOW_DOWNGRADE=0

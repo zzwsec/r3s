@@ -16,6 +16,8 @@ readonly ALPINE_MIRROR="https://dl-cdn.alpinelinux.org/alpine"
 readonly ALPINE_RUNTIME_MIRROR="https://mirrors.cernet.edu.cn/alpine"
 readonly ALPINE_BRANCH="v${ALPINE_VERSION%.*}"
 readonly GH="https://github.com"
+readonly LRZSZ_VERSION="0.13.1"
+readonly LRZSZ_URL="https://ohse.de/uwe/releases/lrzsz-${LRZSZ_VERSION}.tar.gz"
 
 readonly PACKAGES=(
     # Base system
@@ -83,7 +85,39 @@ install_packages() {
 
     log "安装 Alpine 软件包 (${#PACKAGES[@]} 个)"
     in_rootfs /sbin/apk add --no-cache "${PACKAGES[@]}"
+}
 
+# https://ohse.de/uwe/software/lrzsz.html
+build_lrzsz() {
+    local archive="lrzsz-${LRZSZ_VERSION}.tar.gz"
+    local src_dir="/tmp/lrzsz-${LRZSZ_VERSION}"
+    local jobs
+    jobs="$(nproc)"
+
+    log "源码编译安装 lrzsz ${LRZSZ_VERSION}"
+    fetch "$LRZSZ_URL" "$WORK_STAGE/$archive"
+
+    rm -rf -- "$R$src_dir"
+    tar --no-same-owner -xzf "$WORK_STAGE/$archive" -C "$R/tmp"
+    rm -f -- "$WORK_STAGE/$archive"
+
+    in_rootfs /sbin/apk add --no-cache --virtual .build-deps build-base
+    in_rootfs /bin/sh -eu -c '
+        cd "$1"
+        LDFLAGS="-s" ./configure --prefix=/usr/local --disable-nls
+        make -j"$2"
+        make install
+    ' _ "$src_dir" "$jobs"
+
+    [[ -x "$R/usr/local/bin/lrz" && -x "$R/usr/local/bin/lsz" ]] || die "lrzsz 编译产物缺失"
+    ln -sf lrz "$R/usr/local/bin/rz"
+    ln -sf lsz "$R/usr/local/bin/sz"
+
+    rm -rf -- "$R$src_dir"
+    in_rootfs /sbin/apk del .build-deps
+}
+
+finalize_apk() {
     rm -f -- "$R/etc/resolv.conf" "$R/run/openrc/softlevel"
     sed -i "s|^${ALPINE_MIRROR}/|${ALPINE_RUNTIME_MIRROR}/|" "$R/etc/apk/repositories"
 }
@@ -137,6 +171,8 @@ create_service_users() {
 main() {
     extract_minirootfs
     install_packages
+    build_lrzsz
+    finalize_apk
     install_binaries
     create_service_users
     log "Alpine ${ALPINE_VERSION} 根文件系统安装完成"

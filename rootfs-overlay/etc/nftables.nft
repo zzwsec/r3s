@@ -10,6 +10,7 @@ define WAN_IF = "ppp0"
 # Use $LAN_IF for single-arm IPv4 forwarding.
 define IPV4_OUT = $WAN_IF
 define TUN_IF = { "genshin", "Meta", "mihomo", "tun*", "utun*" }
+define DOCKER_IF = { "docker0", "br-*" }
 
 table inet filter {
     chain input {
@@ -17,28 +18,36 @@ table inet filter {
 
         iifname "lo" accept
         ct state invalid drop
-        ct state established,related accept
 
         # Trusted LAN & Mihomo TUN
         iifname $LAN_IF accept
         iifname $TUN_IF accept
 
-        # Rate-limited ICMP / ICMPv6 (includes IPv6 ND, RA, PMTU)
+        # Limit ping before conntrack accepts subsequent echo requests.
+        ip protocol icmp icmp type echo-request limit rate over 10/second drop
+        icmpv6 type echo-request limit rate over 10/second drop
+
+        ct state established,related accept
+
+        # ICMP errors and IPv6 Neighbor Discovery do not consume the ping quota.
         ip protocol icmp icmp type {
             echo-request,
             destination-unreachable,
             time-exceeded
-        } limit rate 10/second accept
+        } accept
 
         icmpv6 type {
             echo-request,
             destination-unreachable,
             packet-too-big,
-            time-exceeded,
+            time-exceeded
+        } accept
+
+        icmpv6 type {
             nd-router-advert,
             nd-neighbor-solicit,
             nd-neighbor-advert
-        } limit rate 10/second accept
+        } ip6 hoplimit 255 accept
 
         # DHCP replies on the uplink
         iifname $WAN_IF meta nfproto ipv4 udp sport 67 udp dport 68 accept
@@ -59,6 +68,13 @@ table inet filter {
         iifname $LAN_IF oifname $WAN_IF meta nfproto ipv6 accept
         iifname $LAN_IF oifname $TUN_IF accept
         iifname $TUN_IF accept
+
+        # Docker: LAN inbound, container-to-container, and outbound only (no WAN inbound)
+        iifname $LAN_IF oifname $DOCKER_IF accept
+        iifname $DOCKER_IF oifname $DOCKER_IF accept
+        iifname $DOCKER_IF oifname $IPV4_OUT meta nfproto ipv4 accept
+        iifname $DOCKER_IF oifname $WAN_IF meta nfproto ipv6 accept
+        iifname $DOCKER_IF oifname $TUN_IF accept
     }
 
     chain output {

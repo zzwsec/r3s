@@ -57,9 +57,9 @@ apply_overlay() {
     copy "$R/etc/skel/." "$R/root/"
 
     set_mode 755 \
-        usr/local/sbin/{grow-root,pin-netnames,sqm-cake,upgrade-kernel} \
-        etc/init.d/{grow-root,pin-netnames,sqm-cake,smartdns,mihomo,nezha-agent} \
-        etc/ppp/wan-pre-up etc/ppp/ip-{up,down}.d/90-sqm-cake
+        usr/local/sbin/{grow-root,nezha-agent-run,pin-netnames,upgrade-kernel} \
+        etc/init.d/{grow-root,pin-netnames,leds,smartdns,mihomo,nezha-agent} \
+        etc/ppp/{wan-pre-up,wan-up}
 
     set_mode 600 \
         etc/nftables.nft \
@@ -69,7 +69,7 @@ apply_overlay() {
     set_mode 644 \
         etc/{dnsmasq.conf,motd,resolv.conf} \
         etc/chrony/chrony.conf \
-        etc/conf.d/{networking,sqm-cake,syslog} \
+        etc/conf.d/{networking,syslog} \
         etc/network/interfaces \
         etc/smartdns/smartdns.conf \
         etc/ssh/sshd_config.d/99-router.conf \
@@ -116,7 +116,7 @@ timeout 10
 label alpine
     kernel /boot/Image-${LINUX_VERSION}
     fdt /boot/dtbs-${LINUX_VERSION}/rockchip/${DTB_NAME}
-    append root=PARTUUID=${ROOT_PARTUUID} rootfstype=ext4 rootwait rw console=${CONSOLE},${CONSOLE_BAUD}n8 net.ifnames=0
+    append root=PARTUUID=${ROOT_PARTUUID} rootfstype=ext4 rootwait rw console=${CONSOLE},${CONSOLE_BAUD}n8 net.ifnames=0 dummy.numdummies=0 ifb.numifbs=0
 EOF
 
     cat > "$R/etc/fstab" <<EOF
@@ -146,12 +146,8 @@ EOF
     fi
 
     if [[ -f "$R/etc/inittab" ]]; then
-        sed -i "/${CONSOLE}/d" "$R/etc/inittab"
-        cat >> "$R/etc/inittab" <<EOF
-
-# Rockchip RK3566 UART2 debug console
-${CONSOLE}::respawn:/sbin/getty -L ${CONSOLE_BAUD} ${CONSOLE} vt100
-EOF
+        # Keep UART2 boot output without starting a serial login.
+        sed -i -e '/^tty[1-6]::/s/^/#/' -e "/^${CONSOLE}::respawn:.*getty /d" "$R/etc/inittab"
     fi
 }
 
@@ -183,7 +179,7 @@ enable_services() {
     log "配置 OpenRC 服务"
     enable_runlevel sysinit  devfs dmesg mdev hwdrivers
     enable_runlevel boot     modules cgroups sysctl hostname bootmisc seedrng syslog \
-                             grow-root pin-netnames nftables networking
+                             grow-root pin-netnames nftables networking leds
     enable_runlevel default  chronyd smartdns dnsmasq sshd
     enable_runlevel shutdown mount-ro killprocs savecache
 }

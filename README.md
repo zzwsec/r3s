@@ -2,66 +2,126 @@
 
 [![构建状态](https://github.com/zzwsec/r3s/actions/workflows/build.yml/badge.svg?branch=main)](https://github.com/zzwsec/r3s/actions/workflows/build.yml)
 
-[下载固件](https://github.com/zzwsec/r3s/releases/latest) · [备忘录](OPS.md)
+[下载固件](https://github.com/zzwsec/r3s/releases/latest) · [管理手册](OPS.md)
 
-RK3566，主线 U-Boot 和 Linux，microSD 启动。默认 PPPoE，可[切换为 DHCP 主路由或单口 IPv4 旁路由](OPS.md#切换模式)。Mihomo、Nezha Agent 和 CAKE SQM 按需启用。
+R3S 默认使用 PPPoE 拨号，光猫需设为桥接模式。
 
-## 🔌 接线与登录
+<a name="flash"></a>
 
-| 项目 | 默认配置 |
-| --- | --- |
-| WAN · `eth0` | 板载 GMAC 接光猫，PPPoE 拨号，`ppp0` MTU 1492 |
-| LAN · `eth1` | PCIe Realtek，`192.168.5.1/24` · `fd00:2000:1108:5::1/64` |
-| DHCP | `192.168.5.10` – `192.168.5.200`，租期 12 小时，IPv6 SLAAC |
-| SSH | `ssh root@192.168.5.1`，初始密码 `admin` |
-| 串口 | UART2 · `1500000 8N1` |
+## 1. 写入镜像
 
-[网口绑定](rootfs-overlay/usr/local/sbin/pin-netnames) 按 `fe010000.ethernet` 和 PCI ID `10ec:8168` 区分 WAN、LAN。
-
-主路由需要两张网卡，旁路由只需要 `eth1`。缺少所需网卡时，OpenRC 不启动 `networking`，可通过串口排查。未接网线不影响启动。
-
-## 🌐 DNS
-
-```mermaid
-flowchart LR
-    D["dnsmasq :53"] --> S["SmartDNS :6053"]
-    S -->|DoH| H["AliDNS / DNSPod"]
-    D -. 可选 .-> M["Mihomo :1053"]
-```
-
-[SmartDNS](rootfs-overlay/etc/smartdns/smartdns.conf) 用 UDP 解析 DoH 上游域名。冷启动依赖板载 RTC 提供初始时间，联网后由 [chrony](rootfs-overlay/etc/chrony/chrony.conf) 校时。时区为 `Asia/Singapore`。
+Windows 下用 [Rufus](https://rufus.ie/zh/) 将 `nanopi-r3s-*.img.xz` 写入 microSD 卡。
 
 <details>
-<summary>转发与队列</summary>
+<summary>在 Linux 下写入镜像</summary>
 
-- 主路由只在 WAN 接收 IPv6 RA。LAN 使用固定前缀 `fd00:2000:1108:5::/64`，重拨不影响内网地址。
-- [nftables](rootfs-overlay/etc/nftables.nft) 默认丢弃未匹配的入站和转发流量。WAN 启用 IPv4 NAT、双向 MSS 钳制，NAT66 仅匹配上述 LAN 前缀。
-- [sysctl](rootfs-overlay/etc/sysctl.d/99-router.conf) 启用双栈转发、BBR 和 fq。
-- [CAKE](rootfs-overlay/etc/conf.d/sqm-cake) 上行挂在 `ppp0`，下行经 IFB。启用后随拨号重挂。
+将镜像和同名 `.sha256` 文件放在同一目录。
+
+```sh
+# 核对 microSD 卡的设备名和挂载点
+lsblk -o NAME,SIZE,MODEL,MOUNTPOINTS
+```
+
+按容量和型号确认 microSD 卡，卸载卡上所有分区。`disk` 填整盘路径，写入会覆盖全盘。
+
+```bash
+# 校验镜像，校验通过后解压并写入整张卡
+(
+    set -eo pipefail
+    image='nanopi-r3s-<alpine>-<linux>.img.xz'
+    disk=/dev/sdX
+    sha256sum -c "${image}.sha256"
+    xz -dc "$image" | sudo dd of="$disk" bs=4M conv=fsync status=progress
+)
+```
 
 </details>
 
-## 💾 启动与回退
+<a name="login"></a>
 
-单个 ext4 根分区，按 PARTUUID 启动，无 initramfs。[首次启动](rootfs-overlay/usr/local/sbin/grow-root) 自动将备份 GPT 移至卡尾，再扩展分区和文件系统。
+## 2. 接线与登录
 
-| 位置 | 内容 |
+断电插卡，按下表接线后通电。
+
+| R3S 网口 | 连接设备 |
 | --- | --- |
-| 扇区 0 – 33 | 保护 MBR 和主 GPT |
-| 32 KiB | U-Boot、TPL、SPL 和 BL31 |
-| 16 MiB | `alpine-root` |
-| 镜像末尾 2 MiB | 备份 GPT 预留空间 |
+| WAN（`eth0`） | 光猫的桥接网口 |
+| LAN（`eth1`） | 电脑，设为自动获取 IP 地址和 DNS |
 
-[内核升级](rootfs-overlay/usr/local/sbin/upgrade-kernel) 按版本安装 Image、DTB 和模块。U-Boot 菜单中的 `alpine` 启动新版，`alpine-prev` 用于回退。
+首次启动时系统会自动扩容。等电脑获取 `192.168.5.x` 地址后再登录，初始密码为 `admin`。
 
-## 🔨 构建
+```sh
+# 在电脑上通过 SSH 登录 R3S
+ssh root@192.168.5.1
+```
 
-[GitHub Actions](.github/workflows/build.yml) 每天 04:00（新加坡时间）检查 Alpine 和 Linux 稳定版。对应 Release 的镜像、内核包及两份校验文件齐全时跳过。[手动构建](https://github.com/zzwsec/r3s/actions/workflows/build.yml)会更新同版本附件。
+```sh
+# 修改 R3S 的 root 密码
+passwd
+```
 
-| 修改内容 | 入口 |
+<a name="wan"></a>
+
+## 3. 配置 PPPoE
+
+```sh
+# 检查 WAN 口的链路状态
+ip -br link show eth0
+```
+
+若显示 `NO-CARRIER`，先检查网线和光猫端口。同时出现 `UP` 和 `LOWER_UP` 表示链路已接通。
+
+```sh
+# 填写运营商提供的宽带账号和密码
+account='宽带账号'
+password='宽带密码'
+
+# 替换拨号配置和认证文件中的出厂占位符
+sed -i -e "s|CHANGE_ME_USER|$account|" \
+       -e "s|CHANGE_ME_PASS|$password|" \
+       /etc/ppp/peers/wan /etc/ppp/chap-secrets /etc/ppp/pap-secrets
+```
+
+```sh
+# 重启 R3S，系统会自动启用 eth0 并拨号
+reboot
+```
+
+<a name="online"></a>
+
+## 4. 验证联网
+
+重启后执行 `ssh root@192.168.5.1`，用新密码登录。
+
+```sh
+# 查看 ppp0 获得的 IPv4 地址
+ip -4 -br addr show ppp0
+
+# 核对 IPv4 默认路由
+ip -4 route show default
+
+# 通过本机 dnsmasq 查询 A 记录
+dig @127.0.0.1 example.com A +time=2 +tries=1
+```
+
+- [ ] `ppp0` 显示 `UP`，并已获得 IPv4 地址。
+- [ ] 默认路由包含 `default dev ppp0`。
+- [ ] `dig` 的 `ANSWER SECTION` 中有 A 记录。
+- [ ] 电脑能打开网页。
+
+<details>
+<summary>拨号失败或无法上网</summary>
+
+```sh
+# 查看最近 20 条拨号日志
+grep -Ei 'pppd|pppoe|PADO|CHAP|PAP' /var/log/messages | tail -n 20
+```
+
+| 现象 | 优先检查 |
 | --- | --- |
-| 上游版本与发布条件 | [resolve-versions.sh](scripts/resolve-versions.sh) |
-| U-Boot、rkbin 和 Linux | [build-boot.sh](scripts/build-boot.sh) · [内核选项](kernel/r3s-router.fragment) |
-| APK 包和附加工具 | [install-rootfs.sh](scripts/install-rootfs.sh) |
-| 预置配置、权限与 OpenRC | [overlay](rootfs-overlay/) · [configure-rootfs.sh](scripts/configure-rootfs.sh) |
-| 分区与压缩 | [pack-image.sh](scripts/pack-image.sh) |
+| PADO 超时 | WAN 口应连接光猫的桥接端口 |
+| CHAP 或 PAP 认证失败 | [修改账号或密码并重新拨号](OPS.md#redial) |
+| 能 ping 通 `223.5.5.5`，但域名解析失败 | [检查 SmartDNS 和 dnsmasq](OPS.md#dns) |
+| 只有电脑无法上网 | 电脑的网关和 DNS 都应为 `192.168.5.1` |
+
+</details>

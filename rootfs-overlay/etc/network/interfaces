@@ -1,5 +1,6 @@
 auto lo
 iface lo inet loopback
+    post-up /sbin/ip link set dev lo state up
 
 auto eth1
 iface eth1 inet static
@@ -10,10 +11,5 @@ iface eth1 inet static
 auto eth0
 iface eth0 inet manual
     pre-up sysctl -qw net.ipv6.conf.eth0.accept_ra=0
-    up ip link set $IFACE up
-    down ip link set $IFACE down
-
-auto ppp0
-iface ppp0 inet ppp
-    ppp-provider wan
-    ppp-physdev eth0
+    post-up pon wan
+    pre-down poff wan || true

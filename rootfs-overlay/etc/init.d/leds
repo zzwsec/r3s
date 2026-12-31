@@ -1,0 +1,29 @@
+#!/sbin/openrc-run
+
+description="Configure NanoPi R3S network LED triggers"
+
+depend() {
+    after pin-netnames networking
+}
+
+set_netdev_led() {
+    local led="/sys/class/leds/$1"
+    local dev="$2"
+
+    [ -d "$led" ] && [ -d "/sys/class/net/$dev" ] || return 0
+    printf 'netdev\n' > "$led/trigger"
+    printf '%s\n' "$dev" > "$led/device_name"
+    for attr in link tx rx; do
+        if [ -w "$led/$attr" ]; then
+            printf '1\n' > "$led/$attr"
+        fi
+    done
+    return 0
+}
+
+start() {
+    ebegin "Configuring network LED triggers"
+    set_netdev_led "green:wan" "eth0"
+    set_netdev_led "green:lan" "eth1"
+    eend $?
+}

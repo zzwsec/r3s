@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+mount --bind /etc/nezha-agent/hosts /etc/hosts
+mount -o remount,bind,ro /etc/hosts
+exec setpriv \
+    --reuid="$(id -u nezha)" \
+    --regid="$(id -g nezha)" \
+    --clear-groups \
+    --inh-caps=+net_raw \
+    --ambient-caps=+net_raw \
+    /usr/local/bin/nezha-agent -c /etc/nezha-agent/config.yml

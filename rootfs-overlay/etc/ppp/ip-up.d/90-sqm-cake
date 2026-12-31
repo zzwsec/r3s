@@ -1,2 +1,0 @@
-#!/bin/sh
-exec /usr/local/sbin/sqm-cake ppp-up "${1:-}"

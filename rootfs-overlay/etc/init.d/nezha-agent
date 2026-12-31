@@ -18,3 +18,9 @@ depend() {
     need net
     after firewall
 }
+
+if [ -f /etc/nezha-agent/hosts ] && [ -x /usr/local/sbin/nezha-agent-run ]; then
+    command="/usr/bin/unshare"
+    command_args="-m --propagation private /usr/local/sbin/nezha-agent-run"
+    unset command_user capabilities
+fi

@@ -76,6 +76,9 @@ fetch_kernel() {
     curl -fsSL --connect-timeout 10 -Y 1024 \
         "$LINUX_MIRROR/v${LINUX_SOURCE_VERSION%%.*}.x/$archive" \
         | xz -T0 -dc | tar -x --no-same-owner -C "$SRC_DIR"
+
+    # Append the R3S board settings to the upstream device tree.
+    cat "$BASE_DIR/kernel/rk3566-nanopi-r3s.dtsi" >> "$KERNEL_SRC/arch/arm64/boot/dts/${DTB%.dtb}.dts"
 }
 
 verify_kconfig() {
@@ -114,6 +117,8 @@ build_kernel() {
     mkdir -p "$STAGE_DIR/boot/dtbs/rockchip"
     cp "$KERNEL_OUT/arch/arm64/boot/Image" "$STAGE_DIR/boot/Image"
     cp "$KERNEL_OUT/arch/arm64/boot/dts/$DTB" "$STAGE_DIR/boot/dtbs/rockchip/"
+    local dtb="$STAGE_DIR/boot/dtbs/$DTB"
+    [[ "$(fdtget "$dtb" /aliases ethernet1)" == "/pcie@fe260000/pcie@0,0/ethernet@0,0" ]] || die "DTB 缺少 PCIe LAN 别名"
 
     kmake LOCALVERSION="$LOCAL_VER" INSTALL_MOD_PATH="$STAGE_DIR" INSTALL_MOD_STRIP=1 \
         modules_install

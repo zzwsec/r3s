@@ -51,7 +51,7 @@ free_name() {
 # A single-arm router only needs the PCIe LAN.
 interfaces="$(ifquery -La)"
 need_wan=no
-if printf '%s\n' "$interfaces" | grep -Eqx 'eth0|ppp0'; then
+if printf '%s\n' "$interfaces" | grep -qx 'eth0'; then
     need_wan=yes
 fi
 

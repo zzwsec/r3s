@@ -1,0 +1,37 @@
+// SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+// Let U-Boot pass the SoC-derived eth1addr to the PCIe RTL8168.
+/ {
+	aliases {
+		ethernet1 = &r3s_lan;
+	};
+};
+
+&pcie2x1 {
+	pcie@0,0 {
+		reg = <0x000000 0 0 0 0>;
+		device_type = "pci";
+		bus-range = <1 0x0f>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		r3s_lan: ethernet@0,0 {
+			compatible = "pci10ec,8168";
+			reg = <0x010000 0 0 0 0>;
+		};
+	};
+};
+
+&gmac1 {
+	/* RK809 SWOUT1 feeds the PHY through FB4. */
+	phy-supply = <&vcc_3v3>;
+	/* The RTL8211F provides both delays in rgmii-id mode. */
+	tx_delay = <0>;
+	rx_delay = <0>;
+};
+
+&tsadc {
+	/* GPIO0_A1 drives active-low RESETn through R1202. */
+	rockchip,hw-tshut-mode = <1>;
+	rockchip,hw-tshut-polarity = <0>;
+};

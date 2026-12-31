@@ -1,0 +1,2 @@
+#!/bin/sh
+exec /sbin/ip link set dev "$1" state up
