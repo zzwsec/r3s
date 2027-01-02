@@ -1,0 +1,16 @@
+{
+  "ip-forward-no-drop": true,
+  "log-driver": "local",
+  "log-opts": {
+    "max-size": "10m",
+    "max-file": "3"
+  },
+  "default-ulimits": {
+    "nofile": {
+      "Name": "nofile",
+      "Soft": 65535,
+      "Hard": 65535
+    }
+  },
+  "live-restore": true
+}

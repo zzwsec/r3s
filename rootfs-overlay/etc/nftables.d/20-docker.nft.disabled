@@ -1,0 +1,8 @@
+# Docker bridge forwarding. Keep unsolicited WAN traffic blocked.
+define DOCKER_IF = { "docker0", "br-*" }
+
+add rule inet filter forward iifname $LAN_IF oifname $DOCKER_IF accept
+add rule inet filter forward iifname $DOCKER_IF oifname $DOCKER_IF accept
+add rule inet filter forward iifname $DOCKER_IF oifname $IPV4_OUT meta nfproto ipv4 accept
+add rule inet filter forward iifname $DOCKER_IF oifname $WAN_IF meta nfproto ipv6 accept
+add rule inet filter forward iifname $DOCKER_IF oifname $TUN_IF accept

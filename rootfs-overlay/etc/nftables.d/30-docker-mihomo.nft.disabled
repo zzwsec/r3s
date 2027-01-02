@@ -1,0 +1,4 @@
+# Requires 20-docker.nft. Keep non-local TCP on the routed path before Mihomo redirect.
+add chain inet nat docker_tcp { type nat hook prerouting priority dstnat - 1; policy accept; }
+add rule inet nat docker_tcp iifname $DOCKER_IF meta nfproto ipv4 meta l4proto tcp fib daddr type != local counter dnat ip to ip daddr
+add rule inet nat docker_tcp iifname $DOCKER_IF meta nfproto ipv6 meta l4proto tcp fib daddr type != local counter dnat ip6 to ip6 daddr

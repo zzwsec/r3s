@@ -436,8 +436,8 @@ dnsmasq --test && rc-service dnsmasq restart
 
 [nftables](rootfs-overlay/etc/nftables.nft) 默认丢弃未匹配的入站和转发流量。
 
-- 允许 `eth1` 和 Mihomo TUN 入站，允许 LAN 访问外网和 Docker 容器。
-- 防火墙预留了 Docker 网桥的转发规则，默认禁止公网主动连接容器。
+- 允许 `eth1` 和 Mihomo TUN 入站，允许 LAN 访问外网。
+- [Docker 转发规则](#docker-firewall)默认禁用，使用 Docker 时按需启用。
 - WAN 进出方向均启用 TCP MSS 钳制。IPv4 出口启用 NAT，NAT66 仅匹配 `fd00:2000:1108:5::/64`。
 
 ```sh
@@ -478,7 +478,7 @@ id -u nezha
 | 配置项 | 取值 |
 | --- | --- |
 | `tun.enable`、`tun.auto-route`、`dns.enable` | `true` |
-| [`tun.auto-redirect`](https://wiki.metacubex.one/config/inbound/tun/#auto-redirect) | `true`，使用 Docker 时需添加[防火墙规则](#docker-firewall) |
+| [`tun.auto-redirect`](https://wiki.metacubex.one/config/inbound/tun/#auto-redirect) | `true`，使用 Docker 时需启用[防火墙规则](#docker-firewall) |
 | `dns.enhanced-mode` | `fake-ip` |
 | `dns.listen` | `127.0.0.1:1053` |
 | `dns.fake-ip-range6` | `2001:2::/48` |
@@ -565,58 +565,43 @@ rc-service nftables status
 apk update && apk add docker docker-cli-compose
 ```
 
-### 2. 保留路由器的转发策略
+### 2. 检查 Docker 配置
 
-首次启动前设置 [`ip-forward-no-drop`](https://docs.docker.com/engine/network/packet-filtering-firewalls/)，避免 Docker 将默认转发策略改为 `DROP`。Docker 仍管理容器网络和端口映射。
+[daemon.json](rootfs-overlay/etc/docker/daemon.json) 已启用 [`ip-forward-no-drop`](https://docs.docker.com/engine/network/packet-filtering-firewalls/)，避免 Docker 将默认转发策略改为 `DROP`。
 
 ```sh
-# 将选项合并到现有配置，首次安装时创建配置文件
-conf=/etc/docker/daemon.json
-mkdir -p /etc/docker
-if [ -f "$conf" ]; then
-    jq '."ip-forward-no-drop" = true' "$conf" > "$conf.new"
-else
-    echo '{"ip-forward-no-drop": true}' > "$conf.new"
-fi &&
-dockerd --validate --config-file "$conf.new" &&
-mv "$conf.new" "$conf"
+# 首次启动前查看并校验配置
+cat /etc/docker/daemon.json
+dockerd --validate --config-file /etc/docker/daemon.json
 ```
 
 <a name="docker-firewall"></a>
 
-### 3. 配置 Mihomo 与 Docker 的防火墙规则
+### 3. 启用 Docker 防火墙规则
 
-不使用 Mihomo 或保持 `auto-redirect: false` 时，直接跳到第 4 步。
+启用 [Docker 转发规则](rootfs-overlay/etc/nftables.d/20-docker.nft.disabled)后，LAN 可访问容器，公网仍不能主动连接容器。
 
 ```sh
-# 检查 TUN 配置和固件预留的 Docker 网桥规则
-grep -E '^  (auto-route|auto-redirect):' /etc/mihomo/config.yaml
-grep -E '^define DOCKER_IF|^include ' /etc/nftables.nft
+# 启用 Docker 转发规则，校验并加载主配置
+cd /etc/nftables.d &&
+mv 20-docker.nft.disabled 20-docker.nft &&
+nft -c -f /etc/nftables.nft && nft -f /etc/nftables.nft &&
+nft list chain inet filter forward
 ```
 
-开启 `auto-redirect` 后，Mihomo 会把容器的 TCP 连接重定向到本机，随后被 `input` 链拦截。以下规则保留原目标地址，让容器流量按路由表转发，无需向容器开放宿主机端口。
+若校验失败，将文件名改回以 `.disabled` 结尾。
+
+不使用 Mihomo 时，直接跳到第 4 步。
+
+使用 Mihomo 时，`tun.auto-route` 和 `tun.auto-redirect` 均设为 `true`，再启用 [Mihomo 兼容规则](rootfs-overlay/etc/nftables.d/30-docker-mihomo.nft.disabled)。
 
 ```sh
-# 在 Mihomo 重定向前处理 Docker 网桥发往非本机地址的 TCP 连接
-mkdir -p /etc/nftables.d
-cat > /etc/nftables.d/docker-mihomo.nft <<'EOF'
-add chain inet nat docker_tcp { type nat hook prerouting priority dstnat - 1; policy accept; }
-add rule inet nat docker_tcp iifname $DOCKER_IF meta l4proto tcp fib daddr type != local counter dnat ip to ip daddr
-add rule inet nat docker_tcp iifname $DOCKER_IF meta l4proto tcp fib daddr type != local counter dnat ip6 to ip6 daddr
-EOF
-
-# 校验并加载主配置，保留 Docker 和 Mihomo 各自的表
-nft -c -f /etc/nftables.nft && nft -f /etc/nftables.nft
+# 启用 Mihomo 兼容规则，校验并加载主配置
+cd /etc/nftables.d &&
+test -f 20-docker.nft &&
+mv 30-docker-mihomo.nft.disabled 30-docker-mihomo.nft &&
+nft -c -f /etc/nftables.nft && nft -f /etc/nftables.nft &&
 nft list chain inet nat docker_tcp
-```
-
-如果 `auto-route` 已开启、`auto-redirect` 仍为 `false`，加载规则后再开启重定向。两项均为 `true` 时跳过此段。
-
-```sh
-# 备份并修改现有 TUN 配置，校验通过后重启 Mihomo
-conf=/etc/mihomo/config.yaml
-sed -i.bak 's/^  auto-redirect: false$/  auto-redirect: true/' "$conf" &&
-mihomo -t -d /etc/mihomo && rc-service mihomo restart
 ```
 
 ### 4. 启动与验证
@@ -638,6 +623,31 @@ ip6tables -S FORWARD | head -1
 
 # 验证容器域名解析和 HTTPS 访问，退出后自动删除容器
 docker run --rm alpine:3.22 sh -c 'nslookup example.com && wget -T 8 -O /dev/null https://example.com'
+```
+
+### 5. 停用 Docker 防火墙规则
+
+默认启用 [`live-restore`](https://docs.docker.com/engine/daemon/live-restore/)，停止服务后容器仍可运行。若不再使用 Docker，先停止所有容器。
+
+```sh
+# 确认没有运行中的容器
+docker ps
+```
+
+```sh
+# 停止 Docker 服务
+rc-service docker stop
+```
+
+```sh
+# 先停用 Mihomo 兼容规则，再停用 Docker 转发规则
+(
+    cd /etc/nftables.d || exit 1
+    for f in 30-docker-mihomo.nft 20-docker.nft; do
+        [ ! -f "$f" ] || mv "$f" "$f.disabled" || exit 1
+    done
+    nft -c -f /etc/nftables.nft && nft -f /etc/nftables.nft
+)
 ```
 
 ---

@@ -10,7 +10,6 @@ define WAN_IF = "ppp0"
 # Use $LAN_IF for single-arm IPv4 forwarding.
 define IPV4_OUT = $WAN_IF
 define TUN_IF = { "genshin", "Meta", "mihomo", "tun*", "utun*" }
-define DOCKER_IF = { "docker0", "br-*" }
 
 table inet filter {
     chain input {
@@ -40,7 +39,8 @@ table inet filter {
             echo-request,
             destination-unreachable,
             packet-too-big,
-            time-exceeded
+            time-exceeded,
+            parameter-problem
         } accept
 
         icmpv6 type {
@@ -68,13 +68,6 @@ table inet filter {
         iifname $LAN_IF oifname $WAN_IF meta nfproto ipv6 accept
         iifname $LAN_IF oifname $TUN_IF accept
         iifname $TUN_IF accept
-
-        # Docker: LAN inbound, container-to-container, and outbound only (no WAN inbound)
-        iifname $LAN_IF oifname $DOCKER_IF accept
-        iifname $DOCKER_IF oifname $DOCKER_IF accept
-        iifname $DOCKER_IF oifname $IPV4_OUT meta nfproto ipv4 accept
-        iifname $DOCKER_IF oifname $WAN_IF meta nfproto ipv6 accept
-        iifname $DOCKER_IF oifname $TUN_IF accept
     }
 
     chain output {
